@@ -1,0 +1,148 @@
+//! Crisp SDF vector icon helpers for Material 3 Expressive system apps,
+//! Quick Settings tiles, status bar indicators, and navigation chrome.
+
+use gfx::Framebuffer;
+
+pub fn draw_m3_switch(fb: &mut Framebuffer, x: f32, y: f32, on: bool, accent: u32) {
+    let track_col = if on { accent } else { 0xFFCBD5E1 };
+    fb.fill_round_rect(x, y, 44.0, 24.0, 12.0, track_col);
+    let thumb_cx = if on { x + 32.0 } else { x + 12.0 };
+    fb.fill_circle(thumb_cx, y + 12.0, 9.0, 0xFFFFFFFF);
+}
+
+pub fn draw_gear_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    for i in 0..8 {
+        let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+        fb.draw_line(
+            cx + ang.cos() * 6.5,
+            cy + ang.sin() * 6.5,
+            cx + ang.cos() * 10.2,
+            cy + ang.sin() * 10.2,
+            2.8,
+            color,
+        );
+    }
+    fb.stroke_circle(cx, cy, 6.2, 2.6, color);
+}
+
+pub fn draw_info_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_circle(cx, cy, 9.5, 2.0, color);
+    fb.fill_circle(cx, cy - 4.4, 1.4, color);
+    fb.draw_line(cx, cy - 0.8, cx, cy + 5.2, 2.2, color);
+}
+
+pub fn draw_search_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_circle(cx - 1.5, cy - 1.5, 5.2, 1.7, color);
+    fb.draw_line(cx + 2.4, cy + 2.4, cx + 6.2, cy + 6.2, 1.8, color);
+}
+
+pub fn draw_clock_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_circle(cx, cy, 10.5, 2.0, color);
+    fb.draw_line(cx, cy, cx, cy - 6.0, 2.0, color);
+    fb.draw_line(cx, cy, cx + 4.5, cy + 2.0, 2.0, color);
+}
+
+pub fn draw_calc_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.draw_line(cx - 8.0, cy - 4.5, cx - 2.0, cy - 4.5, 1.8, color);
+    fb.draw_line(cx - 5.0, cy - 7.5, cx - 5.0, cy - 1.5, 1.8, color);
+    fb.draw_line(cx + 2.0, cy - 4.5, cx + 8.0, cy - 4.5, 1.8, color);
+    fb.draw_line(cx - 7.5, cy + 3.0, cx - 2.5, cy + 8.0, 1.8, color);
+    fb.draw_line(cx - 2.5, cy + 3.0, cx - 7.5, cy + 8.0, 1.8, color);
+    fb.draw_line(cx + 2.0, cy + 4.0, cx + 8.0, cy + 4.0, 1.8, color);
+    fb.draw_line(cx + 2.0, cy + 7.5, cx + 8.0, cy + 7.5, 1.8, color);
+}
+
+pub fn draw_files_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.fill_round_rect(cx - 10.0, cy - 7.0, 9.0, 5.0, 2.0, color);
+    fb.stroke_round_rect(cx - 10.0, cy - 4.0, 20.0, 13.0, 3.0, 2.0, color);
+}
+
+pub fn draw_camera_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_round_rect(cx - 10.5, cy - 6.5, 21.0, 14.5, 3.5, 1.9, color);
+    fb.fill_round_rect(cx - 4.5, cy - 9.5, 9.0, 4.0, 1.5, color);
+    fb.stroke_circle(cx, cy + 0.8, 4.2, 1.8, color);
+}
+
+pub fn draw_gallery_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_round_rect(cx - 10.0, cy - 8.0, 20.0, 16.0, 3.0, 1.9, color);
+    fb.fill_circle(cx - 4.0, cy - 3.0, 2.2, color);
+    fb.draw_line(cx - 7.5, cy + 5.5, cx - 1.5, cy - 0.5, 1.8, color);
+    fb.draw_line(cx - 1.5, cy - 0.5, cx + 2.0, cy + 3.0, 1.8, color);
+    fb.draw_line(cx + 2.0, cy + 3.0, cx + 6.5, cy - 1.5, 1.8, color);
+}
+
+pub fn draw_notes_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_round_rect(cx - 8.5, cy - 9.5, 17.0, 19.0, 3.0, 1.9, color);
+    fb.draw_line(cx - 4.5, cy - 4.0, cx + 4.5, cy - 4.0, 1.7, color);
+    fb.draw_line(cx - 4.5, cy, cx + 4.5, cy, 1.7, color);
+    fb.draw_line(cx - 4.5, cy + 4.0, cx + 1.5, cy + 4.0, 1.7, color);
+}
+
+pub fn draw_phone_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.draw_line(cx - 7.0, cy - 6.0, cx - 2.0, cy - 8.0, 2.8, color);
+    fb.draw_line(cx - 7.0, cy - 6.0, cx - 3.0, cy + 3.0, 2.8, color);
+    fb.draw_line(cx - 3.0, cy + 3.0, cx + 6.0, cy + 7.0, 2.8, color);
+    fb.draw_line(cx + 6.0, cy + 7.0, cx + 8.0, cy + 2.0, 2.8, color);
+}
+
+pub fn draw_messages_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_round_rect(cx - 10.0, cy - 7.5, 20.0, 13.5, 4.0, 1.9, color);
+    fb.draw_line(cx - 4.0, cy + 6.0, cx - 7.0, cy + 9.5, 1.9, color);
+    fb.draw_line(cx - 7.0, cy + 9.5, cx + 0.5, cy + 6.0, 1.9, color);
+    fb.fill_circle(cx - 4.0, cy - 0.8, 1.3, color);
+    fb.fill_circle(cx, cy - 0.8, 1.3, color);
+    fb.fill_circle(cx + 4.0, cy - 0.8, 1.3, color);
+}
+
+pub fn draw_browser_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_circle(cx, cy, 9.8, 1.9, color);
+    fb.draw_line(cx - 9.2, cy, cx + 9.2, cy, 1.5, color);
+    fb.draw_line(cx, cy - 9.2, cx, cy + 9.2, 1.5, color);
+    fb.stroke_circle(cx, cy, 5.0, 1.3, color);
+}
+
+pub fn draw_wifi_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.fill_circle(cx, cy + 4.5, 1.8, color);
+    fb.stroke_circle(cx, cy + 2.5, 5.0, 1.5, color);
+    fb.stroke_circle(cx, cy + 2.0, 8.2, 1.2, color);
+}
+
+pub fn draw_bt_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.draw_line(cx, cy - 7.0, cx, cy + 7.0, 1.6, color);
+    fb.draw_line(cx, cy - 7.0, cx + 4.5, cy - 3.5, 1.6, color);
+    fb.draw_line(cx + 4.5, cy - 3.5, cx - 4.0, cy + 3.5, 1.6, color);
+    fb.draw_line(cx, cy + 7.0, cx + 4.5, cy + 3.5, 1.6, color);
+    fb.draw_line(cx + 4.5, cy + 3.5, cx - 4.0, cy - 3.5, 1.6, color);
+}
+
+pub fn draw_plane_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.draw_line(cx, cy - 7.0, cx, cy + 7.0, 2.0, color);
+    fb.draw_line(cx - 7.0, cy + 1.0, cx + 7.0, cy + 1.0, 2.0, color);
+    fb.draw_line(cx - 3.0, cy + 6.0, cx + 3.0, cy + 6.0, 1.6, color);
+}
+
+pub fn draw_gear_icon_sm(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    for i in 0..6 {
+        let ang = (i as f32) * std::f32::consts::TAU / 6.0;
+        fb.draw_line(
+            cx + ang.cos() * 4.5,
+            cy + ang.sin() * 4.5,
+            cx + ang.cos() * 7.2,
+            cy + ang.sin() * 7.2,
+            1.8,
+            color,
+        );
+    }
+    fb.stroke_circle(cx, cy, 4.2, 1.8, color);
+}
+
+pub fn draw_moon_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_circle(cx, cy, 6.2, 2.0, color);
+    fb.fill_circle(cx + 2.5, cy - 2.0, 3.8, color);
+}
+
+pub fn draw_bolt_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.draw_line(cx + 2.0, cy - 6.5, cx - 3.0, cy + 0.5, 2.0, color);
+    fb.draw_line(cx - 3.0, cy + 0.5, cx + 2.5, cy + 0.5, 2.0, color);
+    fb.draw_line(cx + 2.5, cy + 0.5, cx - 2.0, cy + 6.5, 2.0, color);
+}

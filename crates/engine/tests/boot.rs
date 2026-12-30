@@ -31,7 +31,7 @@ fn boot_headless_sample_apk() {
     let fb = report.framebuffer.expect("framebuffer");
     assert_eq!((fb.width, fb.height), (360, 640));
     // System bars drawn by the engine (status bar top, nav bar bottom).
-    assert_eq!(fb.get_pixel(5, 5), 0xFF202020);
+    assert_eq!(fb.get_pixel(5, 5), 0xFF14161D);
     assert_eq!(fb.get_pixel(5, 635), 0xFF202020);
     assert!(fb.count_pixels_not(0xFF000000) > 0);
 
@@ -159,4 +159,35 @@ fn hidpi_2x_m3e_home_screen_and_settings() {
     fb_light
         .write_png(&out_dir.join("demo-m3e-light.png"))
         .unwrap();
+
+    // Quick Settings shade (dark mode)
+    session.toggle_dark_mode();
+    session.toggle_quick_settings();
+    let fb_qs = session.draw_frame().expect("draw 2x quick settings");
+    fb_qs.write_png(&out_dir.join("demo-m3e-qs.png")).unwrap();
+
+    // Built-in Calculator
+    session.open_calc();
+    let fb_calc = session.draw_frame().expect("draw 2x calc");
+    fb_calc
+        .write_png(&out_dir.join("demo-m3e-calc.png"))
+        .unwrap();
+
+    // Built-in Camera app
+    session.open_camera();
+    let fb_cam = session.draw_frame().expect("draw 2x camera");
+    fb_cam
+        .write_png(&out_dir.join("demo-android-camera.png"))
+        .unwrap();
+
+    // Hardware Power Lock Screen + Volume HUD + Swipe Unlock
+    session.press_home();
+    session.toggle_power_lock();
+    session.volume_up();
+    let fb_lock = session.draw_frame().expect("draw 2x lock screen");
+    fb_lock
+        .write_png(&out_dir.join("demo-android-lock.png"))
+        .unwrap();
+    session.swipe(180.0, 560.0, 180.0, 200.0).unwrap();
+    assert!(session.is_launcher());
 }

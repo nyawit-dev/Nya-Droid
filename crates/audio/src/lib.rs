@@ -218,6 +218,61 @@ impl AudioManager {
     }
 }
 
+/// Play a short, soft synthesized UI chime via the host OS (zero extra deps).
+/// Silently no-ops on headless/unsupported platforms.
+pub fn play_ui_chime(freq_hz: f32, duration_ms: u32, volume: f32) {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn PlaySoundA(psz_sound: *const u8, hmod: isize, fdw_sound: u32) -> i32;
+        }
+        const SND_ASYNC: u32 = 0x0001;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_MEMORY: u32 = 0x0004;
+        let sample_rate = 22_050u32;
+        let n_samples = ((sample_rate as u64 * duration_ms.clamp(20, 600) as u64) / 1000) as usize;
+        let data_bytes = (n_samples * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        let amp = volume.clamp(0.0, 1.0) * 14_000.0;
+        for i in 0..n_samples {
+            let t = i as f32 / sample_rate as f32;
+            let env = (1.0 - (i as f32 / n_samples.max(1) as f32)).powi(2);
+            let s = (t * freq_hz * std::f32::consts::TAU).sin() * env * amp;
+            wav.extend_from_slice(&(s.round() as i16).to_le_bytes());
+        }
+        // Keep a single static buffer alive while SND_ASYNC plays it.
+        use std::sync::{Mutex, OnceLock};
+        static LAST_WAV: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+        let slot = LAST_WAV.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = slot.lock() {
+            unsafe {
+                let _ = PlaySoundA(std::ptr::null(), 0, 0);
+            }
+            *guard = wav;
+            unsafe {
+                let _ = PlaySoundA(guard.as_ptr(), 0, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (freq_hz, duration_ms, volume);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

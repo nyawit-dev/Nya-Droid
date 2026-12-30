@@ -8,6 +8,7 @@ description = "NyawitDroid device engine: ActivityManager mini, launcher, boot (
 
 [dependencies]
 apk = { path = "../apk" }
+audio = { path = "../audio" }
 dex = { path = "../dex" }
 gfx = { path = "../gfx" }
 ndk = { path = "../ndk" }

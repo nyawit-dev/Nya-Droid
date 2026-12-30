@@ -20,6 +20,7 @@ Usage:
       --script <file.txt>            run headless CI script (boot/install/launch/tap/screenshot/shutdown)
       --framework <framework.dex>    framework DEX (default: framework/framework.dex if present)
       --instance-dir <dir>           installed-apps dir (default: .nyawit/instances/default)
+      --gpu                          use wgpu GPU presenter instead of lightweight GDI (Windows)
   nyctl run <file.dex> [ClassName]   run <class>.main(String[]) in the NyawitDroid VM
                                      --framework <framework.dex> load framework DEX first
   nyctl dump <file.dex>              print DEX structure (strings/types/methods/code)
@@ -27,6 +28,13 @@ Usage:
   nyctl device list|create|clone|rename|erase|delete [--devices-dir <dir>]
   nyctl image list|install|uninstall [--images-dir <dir>] [--framework <framework.dex>]
   nyctl adb [--bind 127.0.0.1:5555] [--framework <framework.dex>] [--instance-dir <dir>]
+  nyctl openurl <uri> [--instance-dir <dir>]
+  nyctl push <title> <body> [--app <name>] [--instance-dir <dir>]
+  nyctl location <lat,lon> [label] [--instance-dir <dir>]
+  nyctl battery <pct> [charging] [--instance-dir <dir>]
+  nyctl status-bar [--time HH:MM] [--reset] [--instance-dir <dir>]
+  nyctl privacy reset <pkg> [--instance-dir <dir>]
+  nyctl new-window [--instance-dir <dir>]
   nyctl <file.dex>                   shorthand for `run`
 ";
 
@@ -103,6 +111,13 @@ fn run(args: &[String]) -> CmdResult<()> {
             "device" => cmd_device(rest),
             "image" => cmd_image(rest),
             "adb" => cmd_adb(rest),
+            "openurl" => cmd_openurl(rest),
+            "push" => cmd_push(rest),
+            "location" => cmd_location(rest),
+            "battery" => cmd_battery(rest),
+            "status-bar" => cmd_status_bar(rest),
+            "privacy" => cmd_privacy(rest),
+            "new-window" => cmd_new_window(rest),
             other if other.ends_with(".dex") => {
                 let mut all = vec![other.to_owned()];
                 all.extend(rest.iter().cloned());
@@ -194,6 +209,7 @@ struct BootArgs {
     device: Option<String>,
     devices_dir: String,
     headless: bool,
+    use_gpu: bool,
     script: Option<String>,
     screenshot: Option<String>,
     width: u32,
@@ -210,10 +226,11 @@ fn parse_boot_args(args: &[String]) -> Result<BootArgs, MainError> {
         device: None,
         devices_dir: ".nyawit/devices".to_owned(),
         headless: false,
+        use_gpu: false,
         script: None,
         screenshot: None,
-        width: 360,
-        height: 640,
+        width: 412,
+        height: 915,
         frames: 3,
         tap: None,
         instance_dir: ".nyawit/instances/default".to_owned(),
@@ -254,6 +271,7 @@ fn parse_boot_args(args: &[String]) -> Result<BootArgs, MainError> {
             }
             "--instance-dir" => out.instance_dir = take_value(&mut i)?,
             "--headless" => out.headless = true,
+            "--gpu" => out.use_gpu = true,
             _ if flag.starts_with("--") => return Err(MainError::Usage),
             other => {
                 if out.apk.is_some() {
@@ -359,13 +377,15 @@ fn cmd_boot(args: &[String]) -> CmdResult<()> {
     let mut session =
         engine::DeviceSession::new(framework_dex, installed, dev_w, dev_h, std::io::stdout());
     session.set_device_info(dev_name, dev_api);
+    session.set_instance_dir(instance_dir.clone());
+    session.set_webcam_enabled(true);
     session.set_render_scale(2.0);
     if let Some(apk_path) = &opts.apk {
         let apk_bytes = std::fs::read(apk_path)?;
         let activity = session.launch_apk(apk_bytes)?;
         println!("launched {activity}");
     }
-    run_window(session, instance_dir).map_err(MainError::Failure)
+    run_window(session, instance_dir, opts.use_gpu).map_err(MainError::Failure)
 }
 
 const TOOLBAR_H: u32 = 42;
@@ -382,6 +402,7 @@ struct SimulatorLayout {
     toolbar_btns: [(&'static str, f32, f32); 5],
 }
 
+#[allow(dead_code)]
 fn compute_layout(screen_w: u32, screen_h: u32, show_bezel: bool) -> SimulatorLayout {
     let pad = if show_bezel {
         BEZEL_PAD + BEZEL_OUTER_MARGIN
@@ -411,17 +432,120 @@ fn compute_layout(screen_w: u32, screen_h: u32, show_bezel: bool) -> SimulatorLa
     }
 }
 
+const DEVICE_PRESETS: [(&str, u32, u32, f32); 3] = [
+    ("Pixel 7", 412, 915, 0.72),
+    ("Pixel 9 Pro", 428, 952, 0.70),
+    ("Pixel Tablet", 800, 1280, 0.52),
+];
+const SDK_PRESETS: [(u32, &str); 3] = [(33, "Android 13"), (34, "Android 14"), (35, "Android 15")];
+const PICKER_X: f32 = 10.0;
+const PICKER_Y: f32 = 44.0;
+const PICKER_W: f32 = 224.0;
+const PICKER_ROW_H: f32 = 28.0;
+const TOOLS_X: f32 = 176.0;
+const TOOLS_W: f32 = 216.0;
+const TOOLS_ROW_H: f32 = 26.0;
+const TOOLS_ITEMS: [&str; 13] = [
+    "Battery: Cycle %",
+    "Battery: Toggle Charge",
+    "Network: Cycle Mode",
+    "GPS: Cycle City",
+    "Biometric: Match",
+    "Biometric: Fail",
+    "Push Notification",
+    "Shake Device",
+    "Nav: Gesture / 3-Btn",
+    "Wallpaper: Next",
+    "Debug: FPS HUD",
+    "Debug: Slow Anim / Bounds",
+    "New Simulator Window",
+];
+
+fn compute_layout_fit(
+    win_w: u32,
+    win_h: u32,
+    dev_w: u32,
+    dev_h: u32,
+    show_bezel: bool,
+) -> SimulatorLayout {
+    let pad = if show_bezel {
+        BEZEL_PAD + BEZEL_OUTER_MARGIN
+    } else {
+        0
+    };
+    let avail_w = (win_w as f32 - pad as f32 * 2.0).max(120.0);
+    let avail_h = (win_h as f32 - TOOLBAR_H as f32 - pad as f32 * 2.0).max(160.0);
+    let aspect = dev_w as f32 / dev_h.max(1) as f32;
+    let (screen_w, screen_h) = if avail_w / avail_h > aspect {
+        let sh = avail_h;
+        (sh * aspect, sh)
+    } else {
+        let sw = avail_w;
+        (sw, sw / aspect)
+    };
+    let screen_x = (win_w as f32 - screen_w) * 0.5;
+    let screen_y = TOOLBAR_H as f32 + (win_h as f32 - TOOLBAR_H as f32 - screen_h) * 0.5;
+
+    let labels = ["Home", "Rot", "Theme", "Bezel", "Shot"];
+    let btn_w = 42.0f32;
+    let gap = 4.0f32;
+    let total = labels.len() as f32 * btn_w + (labels.len() as f32 - 1.0) * gap;
+    let mut x = (win_w as f32 - total - 8.0).max(165.0);
+    let mut toolbar_btns = [("Home", 0.0, 0.0); 5];
+    for (i, label) in labels.iter().enumerate() {
+        toolbar_btns[i] = (*label, x, x + btn_w);
+        x += btn_w + gap;
+    }
+    SimulatorLayout {
+        win_w,
+        win_h,
+        screen_x: screen_x.round() as u32,
+        screen_y: screen_y.round() as u32,
+        screen_w: screen_w.round().max(1.0) as u32,
+        screen_h: screen_h.round().max(1.0) as u32,
+        toolbar_btns,
+    }
+}
+
+fn default_window_for_device(dev_w: u32, dev_h: u32, zoom: f32, show_bezel: bool) -> (u32, u32) {
+    let pad = if show_bezel {
+        BEZEL_PAD + BEZEL_OUTER_MARGIN
+    } else {
+        0
+    };
+    let sw = ((dev_w as f32) * zoom).round().max(200.0) as u32;
+    let sh = ((dev_h as f32) * zoom).round().max(240.0) as u32;
+    ((sw + pad * 2).max(400), TOOLBAR_H + sh + pad * 2)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compose_simulator_frame(
+    out_slot: &mut Option<gfx::Framebuffer>,
     screen: &gfx::Framebuffer,
     layout: &SimulatorLayout,
     device_name: &str,
     api_level: u32,
     show_bezel: bool,
     dark_mode: bool,
-) -> gfx::Framebuffer {
+    picker_open: bool,
+    tools_open: bool,
+) {
     let scale = screen.scale;
-    let mut out = gfx::Framebuffer::new_hidpi(layout.win_w, layout.win_h, scale, 0xFF13151B);
-    // Crisp top Simulator Toolbar (Material 3 / Xcode Simulator hybrid).
+    let pw = ((layout.win_w as f32) * scale).round().max(1.0) as u32;
+    let ph = ((layout.win_h as f32) * scale).round().max(1.0) as u32;
+    let out = match out_slot {
+        Some(fb) if fb.width == pw && fb.height == ph && (fb.scale - scale).abs() < 0.001 => {
+            fb.clear(0xFF13151B);
+            fb
+        }
+        slot => slot.insert(gfx::Framebuffer::new_hidpi(
+            layout.win_w,
+            layout.win_h,
+            scale,
+            0xFF13151B,
+        )),
+    };
+
     out.fill_rect(0.0, 0.0, layout.win_w as f32, TOOLBAR_H as f32, 0xFF1C1F27);
     out.fill_rect(
         0.0,
@@ -430,8 +554,34 @@ fn compose_simulator_frame(
         TOOLBAR_H as f32,
         0xFF2E3443,
     );
-    let title = format!("{device_name} · API {api_level}");
-    out.draw_text(&title, 12.0, 26.0, 12.0, 0xFFF1F5F9);
+
+    // Clickable Device & SDK picker pill (Xcode Simulator style)
+    let title = format!("{device_name} · API {api_level} v");
+    let pill_w = (out.measure_text(&title, 10.5) + 22.0).min(162.0);
+    let pill_bg = if picker_open { 0xFF6366F1 } else { 0xFF2B313F };
+    out.fill_round_rect(8.0, 8.0, pill_w, 26.0, 13.0, pill_bg);
+    out.stroke_round_rect(
+        8.0,
+        8.0,
+        pill_w,
+        26.0,
+        13.0,
+        0.8,
+        if picker_open { 0x66FFFFFF } else { 0x26FFFFFF },
+    );
+    out.draw_text(&title, 18.0, 25.0, 10.5, 0xFFF1F5F9);
+
+    // Compact Xcode-style Tools / Features dropdown pill
+    let tx = (8.0 + pill_w + 6.0)
+        .min(layout.win_w as f32 - 290.0)
+        .max(118.0);
+    if tx + 52.0 < layout.toolbar_btns[0].1 {
+        let tbg = if tools_open { 0xFF0D9488 } else { 0xFF2B313F };
+        out.fill_round_rect(tx, 9.0, 50.0, 24.0, 12.0, tbg);
+        out.stroke_round_rect(tx, 9.0, 50.0, 24.0, 12.0, 0.8, 0x26FFFFFF);
+        out.draw_text("Tools", tx + 10.0, 24.5, 10.0, 0xFFF1F5F9);
+    }
+
     for (label, x0, x1) in layout.toolbar_btns {
         let active = (label == "Bezel" && show_bezel) || (label == "Theme" && !dark_mode);
         let bg = if active { 0xFF6366F1 } else { 0xFF2B313F };
@@ -450,66 +600,234 @@ fn compose_simulator_frame(
     }
 
     if show_bezel {
-        let bx = BEZEL_OUTER_MARGIN as f32;
-        let by = (TOOLBAR_H + BEZEL_OUTER_MARGIN) as f32;
+        let bx = layout.screen_x as f32 - BEZEL_PAD as f32;
+        let by = layout.screen_y as f32 - BEZEL_PAD as f32;
         let bw = (layout.screen_w + BEZEL_PAD * 2) as f32;
         let bh = (layout.screen_h + BEZEL_PAD * 2) as f32;
-        // Soft chassis drop shadow
-        out.fill_round_rect_alpha(bx + 2.0, by + 6.0, bw, bh, 38.0, 0x55000000);
-        // Side hardware buttons (volume rocker left, power button right).
-        out.fill_round_rect(bx - 3.5, by + 90.0, 4.5, 34.0, 2.0, 0xFF525B6B);
-        out.fill_round_rect(bx - 3.5, by + 134.0, 4.5, 56.0, 2.0, 0xFF525B6B);
-        out.fill_round_rect(bx + bw - 1.0, by + 124.0, 4.5, 62.0, 2.0, 0xFF525B6B);
-        // Multi-ring anodized titanium chassis + inner dark glass bezel + specular rim.
-        out.fill_round_rect(bx, by, bw, bh, 36.0, 0xFF3E4554);
-        out.stroke_round_rect(bx, by, bw, bh, 36.0, 1.0, 0x44FFFFFF);
-        out.fill_round_rect(bx + 3.0, by + 3.0, bw - 6.0, bh - 6.0, 33.0, 0xFF0A0C10);
+        out.fill_round_rect_alpha(bx + 2.0, by + 6.0, bw, bh, 34.0, 0x55000000);
+        out.fill_round_rect(bx - 3.5, by + bh * 0.16, 4.5, 32.0, 2.0, 0xFF525B6B);
+        out.fill_round_rect(bx - 3.5, by + bh * 0.24, 4.5, 52.0, 2.0, 0xFF525B6B);
+        out.fill_round_rect(bx + bw - 1.0, by + bh * 0.22, 4.5, 58.0, 2.0, 0xFF525B6B);
+        out.fill_round_rect(bx, by, bw, bh, 32.0, 0xFF3E4554);
+        out.stroke_round_rect(bx, by, bw, bh, 32.0, 1.0, 0x44FFFFFF);
+        out.fill_round_rect(bx + 3.0, by + 3.0, bw - 6.0, bh - 6.0, 29.0, 0xFF0A0C10);
         out.stroke_round_rect(
             bx + 3.0,
             by + 3.0,
             bw - 6.0,
             bh - 6.0,
-            33.0,
+            29.0,
             0.8,
             0x1FFFFFFF,
         );
-        out.blit_rounded(screen, layout.screen_x as f32, layout.screen_y as f32, 24.0);
+        out.blit_rounded_scaled(
+            screen,
+            layout.screen_x as f32,
+            layout.screen_y as f32,
+            layout.screen_w as f32,
+            layout.screen_h as f32,
+            22.0,
+        );
         out.stroke_round_rect(
             layout.screen_x as f32,
             layout.screen_y as f32,
             layout.screen_w as f32,
             layout.screen_h as f32,
-            24.0,
+            22.0,
             0.8,
             0x26FFFFFF,
         );
     } else {
-        out.blit_rounded(screen, layout.screen_x as f32, layout.screen_y as f32, 0.0);
+        out.blit_rounded_scaled(
+            screen,
+            layout.screen_x as f32,
+            layout.screen_y as f32,
+            layout.screen_w as f32,
+            layout.screen_h as f32,
+            0.0,
+        );
     }
-    out
+
+    if picker_open {
+        let total_h = 26.0
+            + DEVICE_PRESETS.len() as f32 * PICKER_ROW_H
+            + 26.0
+            + SDK_PRESETS.len() as f32 * PICKER_ROW_H
+            + 12.0;
+        out.fill_round_rect_alpha(
+            PICKER_X + 2.0,
+            PICKER_Y + 4.0,
+            PICKER_W,
+            total_h,
+            14.0,
+            0x77000000,
+        );
+        out.fill_round_rect_alpha(PICKER_X, PICKER_Y, PICKER_W, total_h, 14.0, 0xF51A_1E28);
+        out.stroke_round_rect(PICKER_X, PICKER_Y, PICKER_W, total_h, 14.0, 1.0, 0x33FFFFFF);
+
+        let mut y = PICKER_Y + 6.0;
+        out.draw_text("DEVICE", PICKER_X + 12.0, y + 14.0, 9.5, 0xFF94A3B8);
+        y += 20.0;
+        for (name, w, h, _zoom) in DEVICE_PRESETS {
+            let selected = name == device_name;
+            if selected {
+                out.fill_round_rect(
+                    PICKER_X + 6.0,
+                    y,
+                    PICKER_W - 12.0,
+                    PICKER_ROW_H - 2.0,
+                    8.0,
+                    0xFF6366F1,
+                );
+            }
+            out.draw_text(
+                name,
+                PICKER_X + 14.0,
+                y + 17.0,
+                11.5,
+                if selected { 0xFFFFFFFF } else { 0xFFE2E8F0 },
+            );
+            let dim = format!("{w}×{h}");
+            let dw = out.measure_text(&dim, 10.0);
+            out.draw_text(
+                &dim,
+                PICKER_X + PICKER_W - 14.0 - dw,
+                y + 17.0,
+                10.0,
+                if selected { 0xCCFFFFFF } else { 0xFF64748B },
+            );
+            y += PICKER_ROW_H;
+        }
+        y += 6.0;
+        out.draw_text("ANDROID SDK", PICKER_X + 12.0, y + 14.0, 9.5, 0xFF94A3B8);
+        y += 20.0;
+        for (api, rel) in SDK_PRESETS {
+            let selected = api == api_level;
+            if selected {
+                out.fill_round_rect(
+                    PICKER_X + 6.0,
+                    y,
+                    PICKER_W - 12.0,
+                    PICKER_ROW_H - 2.0,
+                    8.0,
+                    0xFF0D9488,
+                );
+            }
+            let lbl = format!("API {api} · {rel}");
+            out.draw_text(
+                &lbl,
+                PICKER_X + 14.0,
+                y + 17.0,
+                11.5,
+                if selected { 0xFFFFFFFF } else { 0xFFE2E8F0 },
+            );
+            y += PICKER_ROW_H;
+        }
+    }
+
+    if tools_open {
+        let total_h = 26.0 + TOOLS_ITEMS.len() as f32 * TOOLS_ROW_H + 8.0;
+        let tx = TOOLS_X.min(layout.win_w as f32 - TOOLS_W - 8.0).max(8.0);
+        out.fill_round_rect_alpha(tx + 2.0, PICKER_Y + 4.0, TOOLS_W, total_h, 14.0, 0x77000000);
+        out.fill_round_rect_alpha(tx, PICKER_Y, TOOLS_W, total_h, 14.0, 0xF51A_1E28);
+        out.stroke_round_rect(tx, PICKER_Y, TOOLS_W, total_h, 14.0, 1.0, 0x33FFFFFF);
+        out.draw_text(
+            "FEATURES / I/O / DEBUG",
+            tx + 12.0,
+            PICKER_Y + 18.0,
+            9.2,
+            0xFF94A3B8,
+        );
+        let mut y = PICKER_Y + 26.0;
+        for lbl in TOOLS_ITEMS {
+            out.draw_text(lbl, tx + 12.0, y + 16.0, 11.0, 0xFFE2E8F0);
+            y += TOOLS_ROW_H;
+        }
+    }
+}
+
+enum ActivePresenter {
+    #[cfg(target_os = "windows")]
+    Gdi(gfx::GdiPresenter),
+    Gpu(Box<gfx::GpuPresenter>),
+}
+
+impl ActivePresenter {
+    fn new(
+        window: std::sync::Arc<winit::window::Window>,
+        width: u32,
+        height: u32,
+        use_gpu: bool,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        if !use_gpu {
+            return gfx::GdiPresenter::new(window).map(ActivePresenter::Gdi);
+        }
+        let _ = use_gpu;
+        gfx::GpuPresenter::new(window, width, height).map(|p| ActivePresenter::Gpu(Box::new(p)))
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        match self {
+            #[cfg(target_os = "windows")]
+            ActivePresenter::Gdi(p) => p.resize(width, height),
+            ActivePresenter::Gpu(p) => p.resize(width, height),
+        }
+    }
+
+    fn present(&mut self, fb: &gfx::Framebuffer) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "windows")]
+            ActivePresenter::Gdi(p) => p.present(fb),
+            ActivePresenter::Gpu(p) => p.present(fb),
+        }
+    }
 }
 
 struct BootWindowApp {
     session: engine::DeviceSession<std::io::Stdout>,
     instance_dir: std::path::PathBuf,
-    presenter: Option<gfx::GpuPresenter>,
+    presenter: Option<ActivePresenter>,
+    use_gpu: bool,
     window: Option<std::sync::Arc<winit::window::Window>>,
+    composed_buf: Option<gfx::Framebuffer>,
     cursor: Option<(f64, f64)>,
+    drag_start: Option<(f32, f32)>,
+    press_at: Option<std::time::Instant>,
+    modifiers: winit::keyboard::ModifiersState,
     show_bezel: bool,
+    picker_open: bool,
+    tools_open: bool,
+    dirty: bool,
+    zoom: f32,
+    win_logical_w: u32,
+    win_logical_h: u32,
     shot_counter: u32,
-    fps_started: std::time::Instant,
-    fps_frames: u32,
+    last_inbox_poll: std::time::Instant,
 }
 
 impl BootWindowApp {
     fn layout(&self) -> SimulatorLayout {
-        compute_layout(self.session.width(), self.session.height(), self.show_bezel)
+        compute_layout_fit(
+            self.win_logical_w,
+            self.win_logical_h,
+            self.session.width(),
+            self.session.height(),
+            self.show_bezel,
+        )
     }
 
     fn sync_window_size(&mut self) {
-        let lay = self.layout();
+        let (nw, nh) = default_window_for_device(
+            self.session.width(),
+            self.session.height(),
+            self.zoom,
+            self.show_bezel,
+        );
+        self.win_logical_w = nw;
+        self.win_logical_h = nh;
         if let Some(win) = &self.window {
-            let _ = win.request_inner_size(winit::dpi::LogicalSize::new(lay.win_w, lay.win_h));
+            let _ = win.request_inner_size(winit::dpi::LogicalSize::new(nw, nh));
             let dpr = win.scale_factor() as f32;
             self.session.set_render_scale(dpr.max(2.0));
             let phys = win.inner_size();
@@ -537,25 +855,39 @@ impl BootWindowApp {
 fn run_window(
     session: engine::DeviceSession<std::io::Stdout>,
     instance_dir: std::path::PathBuf,
+    use_gpu: bool,
 ) -> Result<(), String> {
     use winit::event::{ElementState, Event, MouseButton, WindowEvent};
     use winit::event_loop::{ControlFlow, EventLoop};
     use winit::keyboard::{KeyCode, PhysicalKey};
 
+    let init_zoom = if session.width() >= 600 { 0.52 } else { 0.72 };
+    let (init_w, init_h) =
+        default_window_for_device(session.width(), session.height(), init_zoom, true);
     let mut state = BootWindowApp {
         session,
         instance_dir,
         presenter: None,
+        use_gpu,
         window: None,
+        composed_buf: None,
         cursor: None,
+        drag_start: None,
+        press_at: None,
+        modifiers: winit::keyboard::ModifiersState::empty(),
         show_bezel: true,
+        picker_open: false,
+        tools_open: false,
+        dirty: true,
+        zoom: init_zoom,
+        win_logical_w: init_w,
+        win_logical_h: init_h,
         shot_counter: 0,
-        fps_started: std::time::Instant::now(),
-        fps_frames: 0,
+        last_inbox_poll: std::time::Instant::now(),
     };
 
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     event_loop
         .run(move |event, elwt| {
             let make_window = |state: &mut BootWindowApp| {
@@ -577,15 +909,18 @@ fn run_window(
                         let dpr = window.scale_factor() as f32;
                         state.session.set_render_scale(dpr.max(2.0));
                         let phys = window.inner_size();
-                        state.presenter =
-                            match gfx::GpuPresenter::new(window.clone(), phys.width, phys.height)
-                            {
-                                Ok(p) => Some(p),
-                                Err(e) => {
-                                    eprintln!("GPU presenter unavailable: {e}");
-                                    None
-                                }
-                            };
+                        state.presenter = match ActivePresenter::new(
+                            window.clone(),
+                            phys.width,
+                            phys.height,
+                            state.use_gpu,
+                        ) {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                eprintln!("Presenter unavailable: {e}");
+                                None
+                            }
+                        };
                         state.window = Some(window);
                     }
                     Err(e) => {
@@ -602,21 +937,49 @@ fn run_window(
                     match event {
                         WindowEvent::CloseRequested => elwt.exit(),
                         WindowEvent::Resized(size) => {
+                            if let Some(win) = &state.window {
+                                let dpr = win.scale_factor().max(1.0);
+                                state.win_logical_w =
+                                    (size.width as f64 / dpr).round().max(400.0) as u32;
+                                state.win_logical_h =
+                                    (size.height as f64 / dpr).round().max(320.0) as u32;
+                            }
                             if let Some(p) = &mut state.presenter {
                                 p.resize(size.width, size.height);
                             }
+                            state.dirty = true;
                         }
                         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                             state
                                 .session
                                 .set_render_scale((scale_factor as f32).max(2.0));
+                            state.dirty = true;
+                        }
+                        WindowEvent::ModifiersChanged(mods) => {
+                            state.modifiers = mods.state();
+                        }
+                        WindowEvent::MouseWheel { delta, .. } => {
+                            let dy = match delta {
+                                winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                                winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                                    (pos.y / 24.0) as f32
+                                }
+                            };
+                            if state.modifiers.alt_key() {
+                                state.session.pinch(dy * 0.15);
+                            } else {
+                                state.session.scroll(dy);
+                            }
+                            state.dirty = true;
                         }
                         WindowEvent::DroppedFile(path) => {
-                            if path
+                            let ext = path
                                 .extension()
-                                .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
-                            {
-                                match engine::install_apk(&state.instance_dir, &path) {
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            match ext.as_str() {
+                                "apk" => match engine::install_apk(&state.instance_dir, &path) {
                                     Ok(info) => {
                                         if let Ok(bytes) = std::fs::read(&path) {
                                             let pkg = info.package.clone();
@@ -633,13 +996,76 @@ fn run_window(
                                         eprintln!("drop install failed: {e}");
                                         state.session.show_toast("Invalid APK");
                                     }
+                                },
+                                "png" => {
+                                    let dir = state.instance_dir.join("screenshots");
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    if let Some(name) = path.file_name() {
+                                        if std::fs::copy(&path, dir.join(name)).is_ok() {
+                                            state.session.open_gallery();
+                                            state.session.show_toast("Imported photo");
+                                        }
+                                    }
                                 }
-                            } else {
-                                state.session.show_toast("Drop an .apk file");
+                                "txt" | "md" => {
+                                    if let Ok(content) = std::fs::read_to_string(&path) {
+                                        let id = state.session.apps.notes_next_id;
+                                        state.session.apps.notes_next_id += 1;
+                                        let title = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "Dropped Note".into());
+                                        state.session.apps.notes.insert(
+                                            0,
+                                            engine::app_state::NoteItem {
+                                                id,
+                                                title,
+                                                body: content,
+                                                pinned: false,
+                                            },
+                                        );
+                                        state.session.save_state();
+                                        state.session.open_notes();
+                                        state.session.show_toast("Imported note");
+                                    }
+                                }
+                                "gpx" => {
+                                    if let Ok(text) = std::fs::read_to_string(&path) {
+                                        if let Some((lat, lon)) = parse_gpx_first_point(&text) {
+                                            state.session.sensors.gps_lat = lat;
+                                            state.session.sensors.gps_lon = lon;
+                                            state.session.sensors.gps_label = "GPX".to_owned();
+                                            state.session.save_state();
+                                            state
+                                                .session
+                                                .show_toast(format!("GPS {lat:.3}, {lon:.3}"));
+                                        }
+                                    }
+                                }
+                                _ => state.session.show_toast("Drop .apk/.png/.txt/.gpx"),
                             }
+                            state.dirty = true;
                         }
                         WindowEvent::CursorMoved { position, .. } => {
                             state.cursor = Some((position.x, position.y));
+                            if let (Some((x0, _y0)), Some(win)) =
+                                (state.drag_start, state.window.as_ref())
+                            {
+                                let lay = state.layout();
+                                let inner = win.inner_size();
+                                let wx = position.x * lay.win_w as f64 / inner.width.max(1) as f64;
+                                let x1 = ((wx - lay.screen_x as f64) * state.session.width() as f64
+                                    / lay.screen_w.max(1) as f64)
+                                    as f32;
+                                let w = state.session.width() as f32;
+                                if x0 < 28.0 && x1 - x0 > 10.0 {
+                                    state.session.set_back_peek((x1 - x0) / 90.0, true);
+                                    state.dirty = true;
+                                } else if x0 > w - 28.0 && x0 - x1 > 10.0 {
+                                    state.session.set_back_peek((x0 - x1) / 90.0, false);
+                                    state.dirty = true;
+                                }
+                            }
                         }
                         WindowEvent::MouseInput {
                             state: ElementState::Pressed,
@@ -654,97 +1080,421 @@ fn run_window(
                                 let wx = cx * lay.win_w as f64 / inner.width.max(1) as f64;
                                 let wy = cy * lay.win_h as f64 / inner.height.max(1) as f64;
 
-                                // Top simulator toolbar clicks
-                                if wy < TOOLBAR_H as f64 {
-                                    for (label, x0, x1) in lay.toolbar_btns {
-                                        if wx >= x0 as f64 && wx <= x1 as f64 {
-                                            match label {
-                                                "Home" => state.session.press_home(),
-                                                "Rot" => {
-                                                    state.session.toggle_orientation();
-                                                    state.sync_window_size();
-                                                }
-                                                "Theme" => state.session.toggle_dark_mode(),
-                                                "Bezel" => {
-                                                    state.show_bezel = !state.show_bezel;
-                                                    state.sync_window_size();
-                                                }
-                                                "Shot" => state.take_screenshot(),
-                                                _ => {}
+                                if state.tools_open {
+                                    let tx = TOOLS_X.min(lay.win_w as f32 - TOOLS_W - 8.0).max(8.0);
+                                    let ty0 = PICKER_Y + 26.0;
+                                    let ty1 = ty0 + TOOLS_ITEMS.len() as f32 * TOOLS_ROW_H;
+                                    if wx >= tx as f64
+                                        && wx <= (tx + TOOLS_W) as f64
+                                        && wy >= ty0 as f64
+                                        && wy < ty1 as f64
+                                    {
+                                        let idx = ((wy - ty0 as f64) / TOOLS_ROW_H as f64) as usize;
+                                        match idx {
+                                            0 => {
+                                                let next =
+                                                    if state.session.sensors.battery_pct <= 20 {
+                                                        100
+                                                    } else {
+                                                        state.session.sensors.battery_pct - 20
+                                                    };
+                                                state.session.set_battery_pct(next);
                                             }
-                                            break;
+                                            1 => state.session.toggle_charging(),
+                                            2 => state.session.cycle_network(),
+                                            3 => state.session.cycle_gps_preset(),
+                                            4 => state.session.trigger_bio(true),
+                                            5 => state.session.trigger_bio(false),
+                                            6 => state.session.push_notification(
+                                                "CLI",
+                                                "Test Notification",
+                                                "Hello from Tools panel!",
+                                            ),
+                                            7 => state.session.shake(),
+                                            8 => state.session.toggle_nav_mode(),
+                                            9 => state.session.cycle_wallpaper(),
+                                            10 => {
+                                                state.session.sensors.show_fps_hud =
+                                                    !state.session.sensors.show_fps_hud;
+                                                state.session.save_state();
+                                            }
+                                            11 => {
+                                                let next = !state.session.sensors.slow_animations;
+                                                state.session.sensors.slow_animations = next;
+                                                state.session.sensors.layout_bounds = next;
+                                                state.session.save_state();
+                                            }
+                                            12 => {
+                                                let _ = spawn_new_simulator(&state.instance_dir);
+                                            }
+                                            _ => {}
                                         }
                                     }
+                                    state.tools_open = false;
+                                    state.dirty = true;
+                                } else if state.picker_open {
+                                    let py_dev = PICKER_Y + 26.0;
+                                    let py_sdk =
+                                        py_dev + DEVICE_PRESETS.len() as f32 * PICKER_ROW_H + 26.0;
+                                    if wx >= PICKER_X as f64 && wx <= (PICKER_X + PICKER_W) as f64 {
+                                        if wy >= py_dev as f64
+                                            && wy
+                                                < (py_dev
+                                                    + DEVICE_PRESETS.len() as f32 * PICKER_ROW_H)
+                                                    as f64
+                                        {
+                                            let idx = ((wy - py_dev as f64) / PICKER_ROW_H as f64)
+                                                as usize;
+                                            if let Some(&(name, dw, dh, dz)) =
+                                                DEVICE_PRESETS.get(idx)
+                                            {
+                                                let api = state.session.api_level();
+                                                state.session.set_device_info(name, api);
+                                                state.session.set_size(dw, dh);
+                                                state.zoom = dz;
+                                                state.sync_window_size();
+                                                state
+                                                    .session
+                                                    .show_toast(format!("{name} ({dw}×{dh})"));
+                                            }
+                                        } else if wy >= py_sdk as f64
+                                            && wy
+                                                < (py_sdk + SDK_PRESETS.len() as f32 * PICKER_ROW_H)
+                                                    as f64
+                                        {
+                                            let idx = ((wy - py_sdk as f64) / PICKER_ROW_H as f64)
+                                                as usize;
+                                            if let Some(&(api, rel)) = SDK_PRESETS.get(idx) {
+                                                let name = state.session.device_name().to_owned();
+                                                state.session.set_device_info(name, api);
+                                                state
+                                                    .session
+                                                    .show_toast(format!("API {api} ({rel})"));
+                                            }
+                                        }
+                                    }
+                                    state.picker_open = false;
+                                    state.dirty = true;
+                                } else if wy < TOOLBAR_H as f64 {
+                                    let pill_w = 162.0f64;
+                                    let tx = (8.0 + pill_w + 6.0)
+                                        .min(lay.win_w as f64 - 290.0)
+                                        .max(118.0);
+                                    if (8.0..=168.0).contains(&wx) {
+                                        state.picker_open = true;
+                                        state.tools_open = false;
+                                    } else if wx >= tx && wx <= tx + 52.0 {
+                                        state.tools_open = !state.tools_open;
+                                        state.picker_open = false;
+                                    } else {
+                                        for (label, x0, x1) in lay.toolbar_btns {
+                                            if wx >= x0 as f64 && wx <= x1 as f64 {
+                                                match label {
+                                                    "Home" => state.session.press_home(),
+                                                    "Rot" => {
+                                                        state.session.toggle_orientation();
+                                                        state.sync_window_size();
+                                                    }
+                                                    "Theme" => state.session.toggle_dark_mode(),
+                                                    "Bezel" => {
+                                                        state.show_bezel = !state.show_bezel;
+                                                        state.sync_window_size();
+                                                    }
+                                                    "Shot" => state.take_screenshot(),
+                                                    _ => {}
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    state.dirty = true;
                                 } else {
-                                    // Map into device screen coordinates
-                                    let sx = wx - lay.screen_x as f64;
-                                    let sy = wy - lay.screen_y as f64;
+                                    // Check clickable hardware bezel buttons (Volume Up/Down left, Power right)
+                                    let bx = lay.screen_x as f64 - BEZEL_PAD as f64;
+                                    let by = lay.screen_y as f64 - BEZEL_PAD as f64;
+                                    let bw = (lay.screen_w + BEZEL_PAD * 2) as f64;
+                                    let bh = (lay.screen_h + BEZEL_PAD * 2) as f64;
+                                    if state.show_bezel && wx >= bx - 10.0 && wx <= bx + 4.0 {
+                                        if wy >= by + bh * 0.14 && wy <= by + bh * 0.22 {
+                                            state.session.volume_up();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        if wy >= by + bh * 0.23 && wy <= by + bh * 0.34 {
+                                            state.session.volume_down();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                    }
+                                    if state.show_bezel
+                                        && wx >= bx + bw - 4.0
+                                        && wx <= bx + bw + 10.0
+                                        && wy >= by + bh * 0.20
+                                        && wy <= by + bh * 0.33
+                                    {
+                                        state.session.toggle_power_lock();
+                                        state.dirty = true;
+                                        return;
+                                    }
+
+                                    // Start tracking press inside device screen (tap vs drag/swipe gesture)
+                                    let sx = (wx - lay.screen_x as f64)
+                                        * state.session.width() as f64
+                                        / lay.screen_w.max(1) as f64;
+                                    let sy = (wy - lay.screen_y as f64)
+                                        * state.session.height() as f64
+                                        / lay.screen_h.max(1) as f64;
                                     if sx >= 0.0
                                         && sy >= 0.0
-                                        && sx <= lay.screen_w as f64
-                                        && sy <= lay.screen_h as f64
+                                        && sx <= state.session.width() as f64
+                                        && sy <= state.session.height() as f64
                                     {
-                                        if let Err(e) = state.session.tap(sx as f32, sy as f32) {
-                                            eprintln!("tap failed: {e}");
-                                        }
+                                        state.drag_start = Some((sx as f32, sy as f32));
+                                        state.press_at = Some(std::time::Instant::now());
                                     }
                                 }
+                            }
+                        }
+                        WindowEvent::MouseInput {
+                            state: ElementState::Released,
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            if let (Some((x0, y0)), Some((cx, cy)), Some(win)) =
+                                (state.drag_start.take(), state.cursor, state.window.clone())
+                            {
+                                let lay = state.layout();
+                                let inner = win.inner_size();
+                                let wx = cx * lay.win_w as f64 / inner.width.max(1) as f64;
+                                let wy = cy * lay.win_h as f64 / inner.height.max(1) as f64;
+                                let x1 = ((wx - lay.screen_x as f64) * state.session.width() as f64
+                                    / lay.screen_w.max(1) as f64)
+                                    as f32;
+                                let y1 = ((wy - lay.screen_y as f64)
+                                    * state.session.height() as f64
+                                    / lay.screen_h.max(1) as f64)
+                                    as f32;
+                                let dist = (x1 - x0).hypot(y1 - y0);
+                                let held_ms =
+                                    state.press_at.take().map_or(0, |t| t.elapsed().as_millis());
+                                let prev_w = state.session.width();
+                                let prev_h = state.session.height();
+                                if state.modifiers.alt_key() && dist >= 10.0 {
+                                    state.session.pinch((y0 - y1) * 0.01);
+                                } else if dist >= 28.0 {
+                                    if let Err(e) = state.session.swipe(x0, y0, x1, y1) {
+                                        eprintln!("swipe failed: {e}");
+                                    }
+                                } else if held_ms >= 420 {
+                                    state.session.long_press(x1, y1);
+                                } else if let Err(e) = state.session.tap(x1, y1) {
+                                    eprintln!("tap failed: {e}");
+                                }
+                                state.session.set_back_peek(0.0, false);
+                                if let Some(n) = state.session.take_camera_shutter_saved() {
+                                    let dir = state.instance_dir.join("screenshots");
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    if let Ok(png) = state.session.capture_photo_png() {
+                                        let _ =
+                                            std::fs::write(dir.join(format!("photo-{n}.png")), png);
+                                    }
+                                }
+                                if state.session.width() != prev_w
+                                    || state.session.height() != prev_h
+                                {
+                                    state.sync_window_size();
+                                }
+                                state.dirty = true;
                             }
                         }
                         WindowEvent::KeyboardInput { event, .. }
                             if event.state == ElementState::Pressed =>
                         {
+                            let ctrl = state.modifiers.control_key();
+                            if ctrl {
+                                if let PhysicalKey::Code(code) = event.physical_key {
+                                    match code {
+                                        KeyCode::KeyV => {
+                                            if let Some(txt) = clipboard_read_text() {
+                                                state.session.paste_clipboard(&txt);
+                                            }
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        KeyCode::KeyC => {
+                                            let txt = state.session.copy_clipboard();
+                                            clipboard_write_text(&txt);
+                                            state.session.show_toast("Copied");
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        KeyCode::KeyZ => {
+                                            state.session.shake();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        KeyCode::KeyS => {
+                                            state.take_screenshot();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             if let PhysicalKey::Code(code) = event.physical_key {
                                 match code {
+                                    KeyCode::Backspace => state.session.backspace(),
+                                    KeyCode::Enter => state.session.submit_enter(),
+                                    KeyCode::Tab => state.session.show_recents(),
+                                    KeyCode::F11 => {
+                                        if let Some(win) = &state.window {
+                                            if win.fullscreen().is_some() {
+                                                win.set_fullscreen(None);
+                                            } else {
+                                                win.set_fullscreen(Some(
+                                                    winit::window::Fullscreen::Borderless(None),
+                                                ));
+                                            }
+                                        }
+                                    }
                                     KeyCode::Escape => {
-                                        if let Err(e) = state.session.press_back() {
+                                        if state.picker_open || state.tools_open {
+                                            state.picker_open = false;
+                                            state.tools_open = false;
+                                        } else if let Err(e) = state.session.press_back() {
                                             eprintln!("back failed: {e}");
                                         }
                                     }
-                                    KeyCode::KeyH | KeyCode::Home => state.session.press_home(),
-                                    KeyCode::KeyR => {
+                                    KeyCode::KeyH
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none()
+                                            && !state.session.apps.browser_editing =>
+                                    {
+                                        state.session.press_home()
+                                    }
+                                    KeyCode::Home => state.session.press_home(),
+                                    KeyCode::KeyL
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
+                                        state.session.toggle_power_lock()
+                                    }
+                                    KeyCode::ArrowUp => state.session.volume_up(),
+                                    KeyCode::ArrowDown => state.session.volume_down(),
+                                    KeyCode::KeyR
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
                                         state.session.toggle_orientation();
                                         state.sync_window_size();
                                     }
-                                    KeyCode::KeyD => state.session.toggle_dark_mode(),
-                                    KeyCode::KeyB => {
+                                    KeyCode::KeyD
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
+                                        state.session.toggle_dark_mode()
+                                    }
+                                    KeyCode::KeyB
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
                                         state.show_bezel = !state.show_bezel;
                                         state.sync_window_size();
                                     }
-                                    KeyCode::KeyS => state.take_screenshot(),
-                                    _ => {}
+                                    KeyCode::KeyS
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
+                                        state.take_screenshot()
+                                    }
+                                    KeyCode::Equal | KeyCode::NumpadAdd => {
+                                        state.zoom = (state.zoom + 0.1).clamp(0.35, 1.5);
+                                        state.sync_window_size();
+                                        state.session.show_toast(format!(
+                                            "{}%",
+                                            (state.zoom * 100.0).round()
+                                        ));
+                                    }
+                                    KeyCode::Minus | KeyCode::NumpadSubtract => {
+                                        state.zoom = (state.zoom - 0.1).clamp(0.35, 1.5);
+                                        state.sync_window_size();
+                                        state.session.show_toast(format!(
+                                            "{}%",
+                                            (state.zoom * 100.0).round()
+                                        ));
+                                    }
+                                    KeyCode::Digit1
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
+                                        state.zoom = 1.0;
+                                        state.sync_window_size();
+                                        state.session.show_toast("100% Real Size");
+                                    }
+                                    KeyCode::Digit0
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
+                                        state.zoom = if state.session.width() >= 600 {
+                                            0.52
+                                        } else {
+                                            0.72
+                                        };
+                                        state.sync_window_size();
+                                        state.session.show_toast("Fit Screen");
+                                    }
+                                    _ => {
+                                        if let Some(txt) = &event.text {
+                                            for ch in txt.chars() {
+                                                if !ch.is_control() {
+                                                    state.session.text_input(ch);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
+                                state.dirty = true;
                             }
                         }
                         WindowEvent::RedrawRequested => {
-                            let frame_start = std::time::Instant::now();
                             let lay = state.layout();
                             let dev_name = state.session.device_name().to_owned();
                             let api_level = state.session.api_level();
                             let show_bezel = state.show_bezel;
                             let dark_mode = state.session.is_dark_mode();
+                            let picker_open = state.picker_open;
+                            let tools_open = state.tools_open;
+                            // Cap internal backing dim to keep RAM lean even when maximized.
+                            let max_dim = lay.win_w.max(lay.win_h).max(1) as f32;
+                            let desired_scale = state
+                                .window
+                                .as_ref()
+                                .map(|w| (w.scale_factor() as f32).max(2.0))
+                                .unwrap_or(2.0);
+                            let safe_scale = desired_scale.min(2048.0 / max_dim).max(1.0);
+                            state.session.set_render_scale(safe_scale);
                             match state.session.draw_frame() {
                                 Ok(screen_fb) => {
-                                    let composed = compose_simulator_frame(
-                                        screen_fb, &lay, &dev_name, api_level, show_bezel,
+                                    compose_simulator_frame(
+                                        &mut state.composed_buf,
+                                        screen_fb,
+                                        &lay,
+                                        &dev_name,
+                                        api_level,
+                                        show_bezel,
                                         dark_mode,
+                                        picker_open,
+                                        tools_open,
                                     );
-                                    state.fps_frames += 1;
-                                    if state.fps_frames >= 60 {
-                                        let elapsed = state.fps_started.elapsed().as_secs_f64();
-                                        println!(
-                                            "fps: {:.1} (last frame {:.2} ms)",
-                                            state.fps_frames as f64 / elapsed.max(0.001),
-                                            frame_start.elapsed().as_secs_f64() * 1000.0
-                                        );
-                                        state.fps_started = std::time::Instant::now();
-                                        state.fps_frames = 0;
-                                    }
-                                    if let Some(p) = &mut state.presenter {
-                                        if let Err(e) = p.present(&composed) {
+                                    if let (Some(p), Some(fb)) =
+                                        (&mut state.presenter, state.composed_buf.as_ref())
+                                    {
+                                        if let Err(e) = p.present(fb) {
                                             eprintln!("present failed: {e}");
                                         }
                                     }
+                                    state.dirty = false;
                                 }
                                 Err(e) => {
                                     eprintln!("draw failed: {e}");
@@ -756,8 +1506,36 @@ fn run_window(
                     }
                 }
                 Event::AboutToWait => {
-                    if let Some(win) = &state.window {
-                        win.request_redraw();
+                    if state.last_inbox_poll.elapsed().as_millis() >= 1000 {
+                        state.last_inbox_poll = std::time::Instant::now();
+                        if state.session.poll_inbox() || state.session.minute_changed() {
+                            state.dirty = true;
+                        }
+                    }
+                    if state.dirty {
+                        if let Some(win) = &state.window {
+                            win.request_redraw();
+                        }
+                    }
+                    if state.session.needs_animation_tick() {
+                        elwt.set_control_flow(ControlFlow::WaitUntil(
+                            std::time::Instant::now() + std::time::Duration::from_millis(16),
+                        ));
+                        state.dirty = true;
+                    } else if state.session.needs_webcam_tick() {
+                        elwt.set_control_flow(ControlFlow::WaitUntil(
+                            std::time::Instant::now() + std::time::Duration::from_millis(33),
+                        ));
+                        state.dirty = true;
+                    } else if state.session.has_active_toast() {
+                        elwt.set_control_flow(ControlFlow::WaitUntil(
+                            std::time::Instant::now() + std::time::Duration::from_millis(250),
+                        ));
+                        state.dirty = true;
+                    } else {
+                        elwt.set_control_flow(ControlFlow::WaitUntil(
+                            std::time::Instant::now() + std::time::Duration::from_millis(1500),
+                        ));
                     }
                 }
                 _ => {}
@@ -1041,3 +1819,262 @@ fn cmd_adb(args: &[String]) -> CmdResult<()> {
     adb::serve(config).map_err(|e| MainError::Failure(e.to_string()))?;
     Ok(())
 }
+
+fn parse_instance_flag(args: &[String]) -> (String, Vec<String>) {
+    let mut instance_dir = ".nyawit/instances/default".to_owned();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--instance-dir" {
+            if let Some(v) = args.get(i + 1) {
+                instance_dir = v.clone();
+                i += 2;
+                continue;
+            }
+        }
+        rest.push(args[i].clone());
+        i += 1;
+    }
+    (instance_dir, rest)
+}
+
+fn queue_inbox_line(instance_dir: &str, filename: &str, line: &str) -> CmdResult<()> {
+    let dir = std::path::Path::new(instance_dir).join("inbox");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(filename);
+    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+    existing.push_str(line);
+    existing.push('\n');
+    std::fs::write(path, existing)?;
+    Ok(())
+}
+
+fn touch_reload_flag(instance_dir: &str) -> CmdResult<()> {
+    let dir = std::path::Path::new(instance_dir).join("inbox");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("reload_state.flag"), "1")?;
+    Ok(())
+}
+
+fn cmd_openurl(args: &[String]) -> CmdResult<()> {
+    let (instance_dir, rest) = parse_instance_flag(args);
+    let Some(uri) = rest.first() else {
+        return Err(MainError::Usage);
+    };
+    queue_inbox_line(&instance_dir, "openurl.queue", uri)?;
+    println!("queued openurl: {uri} -> {instance_dir}");
+    Ok(())
+}
+
+fn cmd_push(args: &[String]) -> CmdResult<()> {
+    let (instance_dir, raw) = parse_instance_flag(args);
+    let mut app = "CLI".to_owned();
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == "--app" {
+            if let Some(v) = raw.get(i + 1) {
+                app = v.clone();
+                i += 2;
+                continue;
+            }
+        }
+        pos.push(raw[i].clone());
+        i += 1;
+    }
+    let (Some(title), Some(body)) = (pos.first(), pos.get(1)) else {
+        return Err(MainError::Usage);
+    };
+    queue_inbox_line(
+        &instance_dir,
+        "notifications.queue",
+        &format!("{app}|{title}|{body}"),
+    )?;
+    println!("queued notification: [{app}] {title}: {body}");
+    Ok(())
+}
+
+fn cmd_location(args: &[String]) -> CmdResult<()> {
+    let (instance_dir, rest) = parse_instance_flag(args);
+    let Some(coords) = rest.first() else {
+        return Err(MainError::Usage);
+    };
+    let (lat_s, lon_s) = coords.split_once(',').ok_or(MainError::Usage)?;
+    let lat: f64 = lat_s.trim().parse().map_err(|_| MainError::Usage)?;
+    let lon: f64 = lon_s.trim().parse().map_err(|_| MainError::Usage)?;
+    let label = rest.get(1).map(|s| s.as_str()).unwrap_or("Custom");
+    let state_path = std::path::Path::new(&instance_dir).join("state.conf");
+    let mut sensors = engine::sensors::SensorState::default();
+    let (dark, vol) = sensors.load_from(&state_path);
+    sensors.gps_lat = lat;
+    sensors.gps_lon = lon;
+    sensors.gps_label = label.to_owned();
+    sensors.save_to(&state_path, dark.unwrap_or(true), vol.unwrap_or(9));
+    touch_reload_flag(&instance_dir)?;
+    println!("set location: {label} ({lat:.5}, {lon:.5})");
+    Ok(())
+}
+
+fn cmd_battery(args: &[String]) -> CmdResult<()> {
+    let (instance_dir, rest) = parse_instance_flag(args);
+    let Some(pct_s) = rest.first() else {
+        return Err(MainError::Usage);
+    };
+    let pct: u8 = pct_s.parse().map_err(|_| MainError::Usage)?;
+    let charging = rest
+        .get(1)
+        .is_some_and(|s| s.eq_ignore_ascii_case("charging") || s == "true");
+    let state_path = std::path::Path::new(&instance_dir).join("state.conf");
+    let mut sensors = engine::sensors::SensorState::default();
+    let (dark, vol) = sensors.load_from(&state_path);
+    sensors.battery_pct = pct.min(100);
+    sensors.battery_charging = charging;
+    sensors.save_to(&state_path, dark.unwrap_or(true), vol.unwrap_or(9));
+    touch_reload_flag(&instance_dir)?;
+    println!(
+        "set battery: {}% ({})",
+        sensors.battery_pct,
+        if charging { "charging" } else { "discharging" }
+    );
+    Ok(())
+}
+
+fn cmd_status_bar(args: &[String]) -> CmdResult<()> {
+    let (instance_dir, raw) = parse_instance_flag(args);
+    let state_path = std::path::Path::new(&instance_dir).join("state.conf");
+    let mut sensors = engine::sensors::SensorState::default();
+    let (dark, vol) = sensors.load_from(&state_path);
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--time" => {
+                i += 1;
+                sensors.override_time = raw.get(i).cloned();
+            }
+            "--reset" => sensors.override_time = None,
+            _ => return Err(MainError::Usage),
+        }
+        i += 1;
+    }
+    sensors.save_to(&state_path, dark.unwrap_or(true), vol.unwrap_or(9));
+    touch_reload_flag(&instance_dir)?;
+    println!("updated status-bar override: {:?}", sensors.override_time);
+    Ok(())
+}
+
+fn cmd_privacy(args: &[String]) -> CmdResult<()> {
+    let (instance_dir, rest) = parse_instance_flag(args);
+    if rest.first().map(String::as_str) != Some("reset") {
+        return Err(MainError::Usage);
+    }
+    let pkg = rest.get(1).map(String::as_str).unwrap_or("all");
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&instance_dir).join("data"));
+    println!("privacy reset complete for {pkg} in {instance_dir}");
+    Ok(())
+}
+
+fn cmd_new_window(args: &[String]) -> CmdResult<()> {
+    let (instance_dir, _) = parse_instance_flag(args);
+    spawn_new_simulator(std::path::Path::new(&instance_dir)).map_err(MainError::Failure)
+}
+
+fn spawn_new_simulator(base_dir: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let sibling = base_dir
+        .parent()
+        .unwrap_or(base_dir)
+        .join(format!("sim-{}", std::process::id()));
+    std::process::Command::new(exe)
+        .args(["sim", "--instance-dir"])
+        .arg(sibling)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn parse_gpx_first_point(text: &str) -> Option<(f64, f64)> {
+    let lat_pos = text.find("lat=\"")? + 5;
+    let lat_end = lat_pos + text[lat_pos..].find('"')?;
+    let lon_pos = text.find("lon=\"")? + 5;
+    let lon_end = lon_pos + text[lon_pos..].find('"')?;
+    let lat = text[lat_pos..lat_end].parse().ok()?;
+    let lon = text[lon_pos..lon_end].parse().ok()?;
+    Some((lat, lon))
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd: isize) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> isize;
+    fn SetClipboardData(format: u32, hmem: isize) -> isize;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+    fn GlobalLock(hmem: isize) -> *mut u8;
+    fn GlobalUnlock(hmem: isize) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_read_text() -> Option<String> {
+    const CF_TEXT: u32 = 1;
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_TEXT);
+        let res = if h != 0 {
+            let ptr = GlobalLock(h);
+            if !ptr.is_null() {
+                let s = std::ffi::CStr::from_ptr(ptr.cast::<std::ffi::c_char>())
+                    .to_string_lossy()
+                    .into_owned();
+                GlobalUnlock(h);
+                Some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        res
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_write_text(text: &str) {
+    const CF_TEXT: u32 = 1;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    let bytes = text.as_bytes();
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len() + 1);
+        if h != 0 {
+            let dst = GlobalLock(h);
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                *dst.add(bytes.len()) = 0;
+                GlobalUnlock(h);
+                let _ = SetClipboardData(CF_TEXT, h);
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn clipboard_read_text() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn clipboard_write_text(_text: &str) {}

@@ -80,7 +80,7 @@ impl GpuPresenter {
             &wgpu::DeviceDescriptor {
                 label: Some("nyawit-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits: adapter.limits(),
                 memory_hints: Default::default(),
             },
             None,

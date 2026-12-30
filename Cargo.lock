@@ -469,6 +469,7 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "apk",
+ "audio",
  "dex",
  "gfx",
  "ndk 0.1.0",

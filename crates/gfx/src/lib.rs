@@ -12,8 +12,12 @@ use std::sync::OnceLock;
 
 pub mod gles;
 pub mod present;
+#[cfg(target_os = "windows")]
+pub mod present_gdi;
 pub use gles::{GlesContext, ShaderStage, Vertex2D};
 pub use present::GpuPresenter;
+#[cfg(target_os = "windows")]
+pub use present_gdi::GdiPresenter;
 
 const ARGB: fn(u8, u8, u8, u8) -> u32 =
     |a, r, g, b| ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
@@ -319,87 +323,190 @@ impl Framebuffer {
         }
     }
 
-    /// Material 3 Expressive multi-stop Aurora mesh wallpaper with subtle dithering
-    /// and a 1-entry cache so idle/repeated frames never recompute the gradient.
+    /// Material 3 Expressive multi-stop Aurora mesh wallpaper with subtle dithering.
+    /// Caches the smooth mesh gradient at logical 1x (half-res when HiDPI) to cut
+    /// cache RAM by ~4x, then bilinearly upsamples into the backing framebuffer.
     pub fn fill_aurora_wallpaper(&mut self, dark: bool) {
+        self.fill_aurora_wallpaper_preset(dark, 0);
+    }
+
+    /// Preset-aware Aurora wallpaper (0=Aurora Indigo, 1=Ocean, 2=Sunset, 3=Minimal Slate).
+    pub fn fill_aurora_wallpaper_preset(&mut self, dark: bool, preset: u8) {
         use std::sync::Mutex;
-        type WallCache = (u32, u32, bool, Vec<u32>);
+        type WallCache = (u32, u32, bool, u8, Vec<u32>);
         static CACHE: OnceLock<Mutex<Option<WallCache>>> = OnceLock::new();
         let mutex = CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = mutex.lock() {
-            if let Some((cw, ch, cdark, ref px)) = *guard {
-                if cw == self.width
-                    && ch == self.height
-                    && cdark == dark
-                    && px.len() == self.pixels.len()
-                {
-                    self.pixels.copy_from_slice(px);
-                    return;
+        let preset = preset % 4;
+        let cw = (self.width as f32 / self.scale).round().max(1.0) as u32;
+        let ch = (self.height as f32 / self.scale).round().max(1.0) as u32;
+        let mut guard = match mutex.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let cache_valid = matches!(
+            *guard,
+            Some((w, h, d, p, ref px)) if w == cw && h == ch && d == dark && p == preset && px.len() == (cw * ch) as usize
+        );
+        if !cache_valid {
+            let need = (cw * ch) as usize;
+            let mut buf = match guard.take() {
+                Some((_, _, _, _, mut existing)) => {
+                    existing.clear();
+                    if existing.capacity() < need {
+                        existing.reserve(need - existing.capacity());
+                    }
+                    existing
+                }
+                None => Vec::with_capacity(need),
+            };
+            let w = cw.max(1) as f32;
+            let h = ch.max(1) as f32;
+            type AuroraOrb = ([f32; 2], f32, [f32; 3]);
+            // Base vertical gradient + 3 soft radial color blooms.
+            let (base_t, base_b, orb1, orb2, orb3): (
+                [f32; 3],
+                [f32; 3],
+                AuroraOrb,
+                AuroraOrb,
+                AuroraOrb,
+            ) = match (dark, preset) {
+                (true, 1) => (
+                    [6.0, 18.0, 32.0],
+                    [7.0, 36.0, 48.0],
+                    ([0.20, 0.22], 0.76, [14.0, 165.0, 233.0]),
+                    ([0.82, 0.44], 0.72, [20.0, 184.0, 166.0]),
+                    ([0.45, 0.82], 0.68, [56.0, 189.0, 248.0]),
+                ),
+                (true, 2) => (
+                    [26.0, 10.0, 24.0],
+                    [42.0, 16.0, 22.0],
+                    ([0.24, 0.18], 0.74, [249.0, 115.0, 22.0]),
+                    ([0.82, 0.42], 0.68, [236.0, 72.0, 153.0]),
+                    ([0.46, 0.82], 0.72, [168.0, 85.0, 247.0]),
+                ),
+                (true, 3) => (
+                    [15.0, 18.0, 24.0],
+                    [22.0, 27.0, 36.0],
+                    ([0.25, 0.22], 0.70, [71.0, 85.0, 105.0]),
+                    ([0.80, 0.45], 0.66, [51.0, 65.0, 85.0]),
+                    ([0.48, 0.80], 0.70, [100.0, 116.0, 139.0]),
+                ),
+                (false, 1) => (
+                    [224.0, 242.0, 254.0],
+                    [207.0, 250.0, 254.0],
+                    ([0.18, 0.16], 0.75, [56.0, 189.0, 248.0]),
+                    ([0.85, 0.34], 0.72, [45.0, 212.0, 191.0]),
+                    ([0.42, 0.82], 0.74, [96.0, 165.0, 250.0]),
+                ),
+                (false, 2) => (
+                    [255.0, 237.0, 213.0],
+                    [252.0, 231.0, 243.0],
+                    ([0.20, 0.18], 0.75, [251.0, 146.0, 60.0]),
+                    ([0.84, 0.36], 0.70, [244.0, 114.0, 182.0]),
+                    ([0.44, 0.82], 0.74, [192.0, 132.0, 252.0]),
+                ),
+                (false, 3) => (
+                    [241.0, 245.0, 249.0],
+                    [226.0, 232.0, 240.0],
+                    ([0.20, 0.18], 0.75, [148.0, 163.0, 184.0]),
+                    ([0.85, 0.36], 0.70, [203.0, 213.0, 225.0]),
+                    ([0.42, 0.82], 0.74, [148.0, 163.0, 184.0]),
+                ),
+                (true, _) => (
+                    [10.0, 12.0, 26.0],
+                    [11.0, 24.0, 36.0],
+                    ([0.22, 0.20], 0.72, [99.0, 102.0, 241.0]), // electric indigo
+                    ([0.84, 0.36], 0.68, [6.0, 182.0, 212.0]),  // vivid cyan
+                    ([0.45, 0.80], 0.70, [168.0, 85.0, 247.0]), // expressive violet
+                ),
+                (false, _) => (
+                    [235.0, 241.0, 255.0],
+                    [226.0, 238.0, 248.0],
+                    ([0.18, 0.16], 0.75, [129.0, 140.0, 248.0]), // soft periwinkle
+                    ([0.85, 0.34], 0.70, [56.0, 189.0, 248.0]),  // sky cyan
+                    ([0.42, 0.82], 0.74, [244.0, 114.0, 182.0]), // warm rose
+                ),
+            };
+            let strength = if dark {
+                if preset == 3 {
+                    0.35
+                } else {
+                    0.50
+                }
+            } else if preset == 3 {
+                0.22
+            } else {
+                0.34
+            };
+            for y in 0..ch {
+                let ny = y as f32 / h;
+                let br = base_t[0] + (base_b[0] - base_t[0]) * ny;
+                let bg = base_t[1] + (base_b[1] - base_t[1]) * ny;
+                let bb = base_t[2] + (base_b[2] - base_t[2]) * ny;
+                for x in 0..cw {
+                    let nx = x as f32 / w;
+                    let mut r = br;
+                    let mut g = bg;
+                    let mut b = bb;
+                    for ([ox, oy], rad, col) in [orb1, orb2, orb3] {
+                        let dx = nx - ox;
+                        let dy = (ny - oy) * 1.15;
+                        let d = ((dx * dx + dy * dy).sqrt() / rad).min(1.0);
+                        let fall = (1.0 - d * d).powi(2) * strength;
+                        r += (col[0] - r) * fall;
+                        g += (col[1] - g) * fall;
+                        b += (col[2] - b) * fall;
+                    }
+                    // Tiny deterministic hash dither (±0.4 LSB) removes 8-bit banding.
+                    let n = (((x.wrapping_mul(374761393)) ^ (y.wrapping_mul(668265263))) & 0xff)
+                        as f32
+                        / 255.0
+                        - 0.5;
+                    buf.push(ARGB(
+                        0xff,
+                        (r + n).clamp(0.0, 255.0) as u8,
+                        (g + n).clamp(0.0, 255.0) as u8,
+                        (b + n).clamp(0.0, 255.0) as u8,
+                    ));
                 }
             }
+            *guard = Some((cw, ch, dark, preset, buf));
         }
-        let w = self.width.max(1) as f32;
-        let h = self.height.max(1) as f32;
-        type AuroraOrb = ([f32; 2], f32, [f32; 3]);
-        // Base vertical gradient + 3 soft radial color blooms.
-        let (base_t, base_b, orb1, orb2, orb3): (
-            [f32; 3],
-            [f32; 3],
-            AuroraOrb,
-            AuroraOrb,
-            AuroraOrb,
-        ) = if dark {
-            (
-                [10.0, 12.0, 26.0],
-                [11.0, 24.0, 36.0],
-                ([0.22, 0.20], 0.72, [99.0, 102.0, 241.0]), // electric indigo
-                ([0.84, 0.36], 0.68, [6.0, 182.0, 212.0]),  // vivid cyan
-                ([0.45, 0.80], 0.70, [168.0, 85.0, 247.0]), // expressive violet
-            )
-        } else {
-            (
-                [235.0, 241.0, 255.0],
-                [226.0, 238.0, 248.0],
-                ([0.18, 0.16], 0.75, [129.0, 140.0, 248.0]), // soft periwinkle
-                ([0.85, 0.34], 0.70, [56.0, 189.0, 248.0]),  // sky cyan
-                ([0.42, 0.82], 0.74, [244.0, 114.0, 182.0]), // warm rose
-            )
+        let Some((_, _, _, _, ref src)) = *guard else {
+            return;
         };
-        let strength = if dark { 0.50 } else { 0.34 };
+        if cw == self.width && ch == self.height {
+            self.pixels.copy_from_slice(src);
+            return;
+        }
+        let max_sx = (cw - 1) as usize;
+        let max_sy = (ch - 1) as usize;
+        let dw = self.width.max(1) as f32;
+        let dh = self.height.max(1) as f32;
+        let cw_f = cw as f32;
+        let ch_f = ch as f32;
         for y in 0..self.height {
-            let ny = y as f32 / h;
-            let row = y as usize * self.width as usize;
-            let br = base_t[0] + (base_b[0] - base_t[0]) * ny;
-            let bg = base_t[1] + (base_b[1] - base_t[1]) * ny;
-            let bb = base_t[2] + (base_b[2] - base_t[2]) * ny;
+            let fy = ((y as f32 + 0.5) * ch_f / dh - 0.5).clamp(0.0, max_sy as f32);
+            let sy0 = fy.floor() as usize;
+            let sy1 = (sy0 + 1).min(max_sy);
+            let v = fy - sy0 as f32;
+            let r0 = sy0 * cw as usize;
+            let r1 = sy1 * cw as usize;
+            let dst_row = y as usize * self.width as usize;
             for x in 0..self.width {
-                let nx = x as f32 / w;
-                let mut r = br;
-                let mut g = bg;
-                let mut b = bb;
-                for ([ox, oy], rad, col) in [orb1, orb2, orb3] {
-                    let dx = nx - ox;
-                    let dy = (ny - oy) * 1.15;
-                    let d = ((dx * dx + dy * dy).sqrt() / rad).min(1.0);
-                    let fall = (1.0 - d * d).powi(2) * strength;
-                    r += (col[0] - r) * fall;
-                    g += (col[1] - g) * fall;
-                    b += (col[2] - b) * fall;
-                }
-                // Tiny deterministic hash dither (±0.4 LSB) removes 8-bit banding.
-                let n = (((x.wrapping_mul(374761393)) ^ (y.wrapping_mul(668265263))) & 0xff) as f32
-                    / 255.0
-                    - 0.5;
-                self.pixels[row + x as usize] = ARGB(
-                    0xff,
-                    (r + n).clamp(0.0, 255.0) as u8,
-                    (g + n).clamp(0.0, 255.0) as u8,
-                    (b + n).clamp(0.0, 255.0) as u8,
+                let fx = ((x as f32 + 0.5) * cw_f / dw - 0.5).clamp(0.0, max_sx as f32);
+                let sx0 = fx.floor() as usize;
+                let sx1 = (sx0 + 1).min(max_sx);
+                let u = fx - sx0 as f32;
+                self.pixels[dst_row + x as usize] = bilerp_argb(
+                    src[r0 + sx0],
+                    src[r0 + sx1],
+                    src[r1 + sx0],
+                    src[r1 + sx1],
+                    u,
+                    v,
                 );
             }
-        }
-        if let Ok(mut guard) = mutex.lock() {
-            *guard = Some((self.width, self.height, dark, self.pixels.clone()));
         }
     }
 
@@ -441,6 +548,78 @@ impl Framebuffer {
                 if cov <= 0.0 {
                     continue;
                 }
+                let idx = dst_row + px as usize;
+                self.pixels[idx] = if cov >= 0.999 {
+                    sp
+                } else {
+                    blend_over(
+                        with_alpha(sp, (cov * 255.0).round() as u8),
+                        self.pixels[idx],
+                    )
+                };
+            }
+        }
+    }
+
+    /// Bilinear scaled blit of `src` into logical rect `(dx, dy, dw, dh)` with
+    /// SDF anti-aliased rounded corners — keeps zoomed/resized simulator screens sharp!
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_rounded_scaled(
+        &mut self,
+        src: &Framebuffer,
+        dx: f32,
+        dy: f32,
+        dw: f32,
+        dh: f32,
+        radius: f32,
+    ) {
+        if src.width == 0 || src.height == 0 || dw <= 0.0 || dh <= 0.0 {
+            return;
+        }
+        let s = self.scale;
+        let (pdx, pdy, pdw, pdh) = (dx * s, dy * s, dw * s, dh * s);
+        let r = (radius * s).max(0.0);
+        let hx = pdw * 0.5 - r;
+        let hy = pdh * 0.5 - r;
+        let cx_mid = pdx + pdw * 0.5;
+        let cy_mid = pdy + pdh * 0.5;
+        let (x0, y0, x1, y1) = self.clamp_rect_phys(pdx, pdy, pdx + pdw, pdy + pdh);
+        let sw_m1 = (src.width - 1) as f32;
+        let sh_m1 = (src.height - 1) as f32;
+
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let v = ((fy - pdy) / pdh * sh_m1).clamp(0.0, sh_m1);
+            let sy0 = v.floor() as u32;
+            let sy1 = (sy0 + 1).min(src.height - 1);
+            let fv = v - sy0 as f32;
+            let dy_f = (fy - cy_mid).abs() - hy;
+            let dst_row = py as usize * self.width as usize;
+            let r0 = sy0 as usize * src.width as usize;
+            let r1 = sy1 as usize * src.width as usize;
+
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let cov = if r > 0.0 {
+                    let dx_f = (fx - cx_mid).abs() - hx;
+                    (0.5 - sdf_round_box(dx_f, dy_f, r)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+                let u = ((fx - pdx) / pdw * sw_m1).clamp(0.0, sw_m1);
+                let sx0 = u.floor() as u32;
+                let sx1 = (sx0 + 1).min(src.width - 1);
+                let fu = u - sx0 as f32;
+
+                let p00 = src.pixels[r0 + sx0 as usize];
+                let p10 = src.pixels[r0 + sx1 as usize];
+                let p01 = src.pixels[r1 + sx0 as usize];
+                let p11 = src.pixels[r1 + sx1 as usize];
+                let sp = bilerp_argb(p00, p10, p01, p11, fu, fv);
+
                 let idx = dst_row + px as usize;
                 self.pixels[idx] = if cov >= 0.999 {
                     sp
@@ -545,6 +724,118 @@ impl Framebuffer {
         }
     }
 
+    /// Multiply RGB brightness across the framebuffer (`factor` in `0.2..=1.0`).
+    pub fn apply_brightness(&mut self, factor: f32) {
+        let f = factor.clamp(0.15, 1.0);
+        if f >= 0.99 {
+            return;
+        }
+        let scale = (f * 256.0).round() as u32;
+        for p in &mut self.pixels {
+            let a = *p & 0xFF00_0000;
+            let r = (((*p >> 16) & 0xff) * scale) >> 8;
+            let g = (((*p >> 8) & 0xff) * scale) >> 8;
+            let b = ((*p & 0xff) * scale) >> 8;
+            *p = a | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    /// Downscale this framebuffer into a tiny ARGB thumbnail `(w, h, pixels)` for Recents cards.
+    pub fn capture_thumbnail(&self, tw: u32, th: u32) -> (u32, u32, Vec<u32>) {
+        let tw = tw.max(1);
+        let th = th.max(1);
+        let mut out = Vec::with_capacity((tw * th) as usize);
+        for y in 0..th {
+            let sy = ((y as usize) * (self.height as usize) / (th as usize))
+                .min(self.height.saturating_sub(1) as usize);
+            let row = sy * self.width as usize;
+            for x in 0..tw {
+                let sx = ((x as usize) * (self.width as usize) / (tw as usize))
+                    .min(self.width.saturating_sub(1) as usize);
+                out.push(self.pixels[row + sx]);
+            }
+        }
+        (tw, th, out)
+    }
+
+    /// Blit a raw ARGB image with aspect-preserving center-crop (`cover` fit),
+    /// optional horizontal mirror (selfie camera), zoom factor, and SDF rounded corners.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_cover_rounded(
+        &mut self,
+        src: &[u32],
+        src_w: u32,
+        src_h: u32,
+        dx: f32,
+        dy: f32,
+        dw: f32,
+        dh: f32,
+        radius: f32,
+        mirror_x: bool,
+        zoom: f32,
+    ) {
+        if src_w == 0
+            || src_h == 0
+            || dw <= 0.0
+            || dh <= 0.0
+            || src.len() < (src_w * src_h) as usize
+        {
+            return;
+        }
+        let s = self.scale;
+        let (px, py, pw, ph) = (dx * s, dy * s, dw * s, dh * s);
+        let r = (radius * s).clamp(0.0, pw.min(ph) * 0.5);
+        let (x0, y0, x1, y1) = self.clamp_rect_phys(px, py, px + pw, py + ph);
+        let cx_mid = px + pw * 0.5;
+        let cy_mid = py + ph * 0.5;
+        let hx = pw * 0.5 - r;
+        let hy = ph * 0.5 - r;
+
+        let src_aspect = src_w as f32 / src_h as f32;
+        let dst_aspect = dw / dh;
+        let z = zoom.max(0.5);
+        let (mut crop_w, mut crop_h) = if src_aspect > dst_aspect {
+            (src_h as f32 * dst_aspect, src_h as f32)
+        } else {
+            (src_w as f32, src_w as f32 / dst_aspect)
+        };
+        crop_w = (crop_w / z).clamp(1.0, src_w as f32);
+        crop_h = (crop_h / z).clamp(1.0, src_h as f32);
+        let sx0 = (src_w as f32 - crop_w) * 0.5;
+        let sy0 = (src_h as f32 - crop_h) * 0.5;
+
+        for iy in y0..y1 {
+            let fy = iy as f32 + 0.5;
+            let dy_sdf = (fy - cy_mid).abs() - hy;
+            let v = ((fy - py) / ph).clamp(0.0, 1.0);
+            let sy = (sy0 + v * crop_h).min(src_h as f32 - 1.0) as usize;
+            let src_row = sy * src_w as usize;
+            let dst_row = iy as usize * self.width as usize;
+            for ix in x0..x1 {
+                let fx = ix as f32 + 0.5;
+                let dx_sdf = (fx - cx_mid).abs() - hx;
+                let dist = sdf_round_box(dx_sdf, dy_sdf, r);
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let mut u = ((fx - px) / pw).clamp(0.0, 1.0);
+                if mirror_x {
+                    u = 1.0 - u;
+                }
+                let sx = (sx0 + u * crop_w).min(src_w as f32 - 1.0) as usize;
+                let col = src[src_row + sx] | 0xFF00_0000;
+                let idx = dst_row + ix as usize;
+                if cov >= 0.995 {
+                    self.pixels[idx] = col;
+                } else {
+                    self.pixels[idx] =
+                        blend_over(with_alpha(col, (cov * 255.0) as u8), self.pixels[idx]);
+                }
+            }
+        }
+    }
+
     /// Encode as PNG (RGBA) and return bytes.
     pub fn encode_png(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut out: Vec<u8> = Vec::new();
@@ -579,6 +870,20 @@ fn sdf_round_box(dx: f32, dy: f32, r: f32) -> f32 {
     let qx = dx.max(0.0);
     let qy = dy.max(0.0);
     (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+#[inline]
+fn bilerp_argb(p00: u32, p10: u32, p01: u32, p11: u32, u: f32, v: f32) -> u32 {
+    let ch = |shift: u32| -> u8 {
+        let c00 = ((p00 >> shift) & 0xff) as f32;
+        let c10 = ((p10 >> shift) & 0xff) as f32;
+        let c01 = ((p01 >> shift) & 0xff) as f32;
+        let c11 = ((p11 >> shift) & 0xff) as f32;
+        let top = c00 + (c10 - c00) * u;
+        let bot = c01 + (c11 - c01) * u;
+        (top + (bot - top) * v).round().clamp(0.0, 255.0) as u8
+    };
+    ARGB(0xff, ch(16), ch(8), ch(0))
 }
 
 #[inline]
