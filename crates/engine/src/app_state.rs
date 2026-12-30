@@ -296,9 +296,11 @@ impl SystemAppsState {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
-                let is_img = path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                let is_img = path.extension().is_some_and(|e| {
+                    ["png", "jpg", "jpeg", "webp", "gif"]
+                        .iter()
+                        .any(|x| e.eq_ignore_ascii_case(x))
+                });
                 if is_img {
                     let name = path
                         .file_name()
