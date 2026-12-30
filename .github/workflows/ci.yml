@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: windows-latest
+            label: windows-x86_64
+          - os: macos-14 # Apple Silicon (arm64)
+            label: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+      - name: Fase 0 gate - hello.dex
+        run: cargo run --quiet -- examples/hello/hello.dex
+      - name: Fase 0 gate - calc.dex
+        run: cargo run --quiet -- examples/calc/calc.dex
+      - name: Fase 1 gate - inspect sample APK
+        run: cargo run --quiet -- inspect examples/apk-sample/sample.apk
+      - name: Fase 2 gate - TestApp on framework DEX
+        run: cargo run --quiet -- run examples/fase2/app.dex TestApp --framework framework/framework.dex
+      - name: Fase 3 gate - headless boot sample APK
+        run: cargo run --quiet -- boot examples/apk-sample/sample.apk --headless --frames 2 --screenshot target/sample-boot.png
+      - name: Fase 4 gate - ADB unit smoke
+        run: cargo test -p adb --lib -- --nocapture
+      - name: Fase 5 gate - NDK loader/executor smoke (Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test -p ndk@0.1.0 --lib -- --nocapture
+      - name: Fase 5 gate - build JNI harness .so (Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        run: ./examples/fase5/jni-harness/build.sh target/debug
+      - name: Fase 5 gate - JNI harness .so end-to-end load + JNI_OnLoad (Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test -p ndk@0.1.0 --test jni_harness -- --nocapture
+      - name: Fase 6 gate - GLES, Audio, JDWP, JIT, and boot benchmark
+        run: cargo test -p audio -p jdwp -p engine -- --nocapture
+      - name: Fase 7 gate - multi-device manager & parallel headless script
+        run: cargo test -p device -p engine --test multi_device_fase7 -- --nocapture
+      - name: Fase 8 gate - multi-SDK .ndimg images & checksums
+        run: cargo test -p ndimg -- --nocapture
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check

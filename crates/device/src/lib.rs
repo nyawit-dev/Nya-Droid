@@ -1,0 +1,385 @@
+//! Multi-instance device manager and hardware profiles (plan Fase 7, §2.2/§2.3).
+//!
+//! Each device instance lives in its own isolated directory:
+//!   `<root>/<slug>/`
+//!     `device.conf`     metadata (name, api_level, profile, width, height, dpi, ram_mb)
+//!     `apps/`           installed APK files
+//!     `data/`           per-device app data
+//!     `screenshots/`    captured screenshots
+//!
+//! Uses a plain `key=value` format so the crate stays zero-dependency.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub enum DeviceError {
+    Io(std::io::Error),
+    NotFound(String),
+    AlreadyExists(String),
+    InvalidProfile(String),
+    InvalidName(String),
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceError::Io(e) => write!(f, "I/O: {e}"),
+            DeviceError::NotFound(n) => write!(f, "device not found: {n}"),
+            DeviceError::AlreadyExists(n) => write!(f, "device already exists: {n}"),
+            DeviceError::InvalidProfile(p) => {
+                write!(f, "unknown profile '{p}' (expected phone|phablet|tablet)")
+            }
+            DeviceError::InvalidName(n) => write!(f, "invalid device name: '{n}'"),
+        }
+    }
+}
+
+impl std::error::Error for DeviceError {}
+
+impl From<std::io::Error> for DeviceError {
+    fn from(e: std::io::Error) -> Self {
+        DeviceError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, DeviceError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceProfile {
+    Phone,
+    Phablet,
+    Tablet,
+}
+
+impl DeviceProfile {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "phone" => Ok(DeviceProfile::Phone),
+            "phablet" => Ok(DeviceProfile::Phablet),
+            "tablet" => Ok(DeviceProfile::Tablet),
+            other => Err(DeviceError::InvalidProfile(other.to_string())),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceProfile::Phone => "phone",
+            DeviceProfile::Phablet => "phablet",
+            DeviceProfile::Tablet => "tablet",
+        }
+    }
+
+    pub fn specs(self) -> (u32, u32, u32, u32) {
+        // (width, height, dpi, ram_mb)
+        match self {
+            DeviceProfile::Phone => (360, 640, 320, 4096),
+            DeviceProfile::Phablet => (412, 915, 420, 6144),
+            DeviceProfile::Tablet => (800, 1280, 240, 8192),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInstance {
+    pub name: String,
+    pub slug: String,
+    pub api_level: u32,
+    pub profile: DeviceProfile,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub ram_mb: u32,
+    pub dir: PathBuf,
+}
+
+impl DeviceInstance {
+    pub fn apps_dir(&self) -> PathBuf {
+        self.dir.join("apps")
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    pub fn screenshots_dir(&self) -> PathBuf {
+        self.dir.join("screenshots")
+    }
+
+    fn format_conf(&self) -> String {
+        format!(
+            "name={}\napi_level={}\nprofile={}\nwidth={}\nheight={}\ndpi={}\nram_mb={}\n",
+            self.name,
+            self.api_level,
+            self.profile.as_str(),
+            self.width,
+            self.height,
+            self.dpi,
+            self.ram_mb
+        )
+    }
+
+    fn parse_conf(dir: &Path, text: &str) -> Result<Self> {
+        let mut name = None;
+        let mut api_level = 33u32;
+        let mut profile = DeviceProfile::Phone;
+        let mut width = None;
+        let mut height = None;
+        let mut dpi = None;
+        let mut ram_mb = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "name" => name = Some(v.trim().to_string()),
+                "api_level" => api_level = v.trim().parse().unwrap_or(33),
+                "profile" => profile = DeviceProfile::parse(v.trim())?,
+                "width" => width = v.trim().parse().ok(),
+                "height" => height = v.trim().parse().ok(),
+                "dpi" => dpi = v.trim().parse().ok(),
+                "ram_mb" => ram_mb = v.trim().parse().ok(),
+                _ => {}
+            }
+        }
+        let name = name.ok_or_else(|| DeviceError::InvalidName(dir.display().to_string()))?;
+        let (pw, ph, pdpi, pram) = profile.specs();
+        let slug = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| slugify(&name));
+        Ok(Self {
+            name,
+            slug,
+            api_level,
+            profile,
+            width: width.unwrap_or(pw),
+            height: height.unwrap_or(ph),
+            dpi: dpi.unwrap_or(pdpi),
+            ram_mb: ram_mb.unwrap_or(pram),
+            dir: dir.to_path_buf(),
+        })
+    }
+}
+
+pub fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+pub struct DeviceManager {
+    root: PathBuf,
+}
+
+impl DeviceManager {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn device_dir(&self, name: &str) -> Result<(String, PathBuf)> {
+        let slug = slugify(name);
+        if slug.is_empty() {
+            return Err(DeviceError::InvalidName(name.to_string()));
+        }
+        Ok((slug.clone(), self.root.join(slug)))
+    }
+
+    fn ensure_subdirs(dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir.join("apps"))?;
+        fs::create_dir_all(dir.join("data"))?;
+        fs::create_dir_all(dir.join("screenshots"))?;
+        Ok(())
+    }
+
+    pub fn create(
+        &self,
+        name: &str,
+        api_level: u32,
+        profile: DeviceProfile,
+    ) -> Result<DeviceInstance> {
+        let (slug, dir) = self.device_dir(name)?;
+        if dir.exists() {
+            return Err(DeviceError::AlreadyExists(name.to_string()));
+        }
+        Self::ensure_subdirs(&dir)?;
+        let (width, height, dpi, ram_mb) = profile.specs();
+        let inst = DeviceInstance {
+            name: name.trim().to_string(),
+            slug,
+            api_level,
+            profile,
+            width,
+            height,
+            dpi,
+            ram_mb,
+            dir: dir.clone(),
+        };
+        fs::write(dir.join("device.conf"), inst.format_conf())?;
+        Ok(inst)
+    }
+
+    pub fn get(&self, name: &str) -> Result<DeviceInstance> {
+        let (_, dir) = self.device_dir(name)?;
+        let conf_path = dir.join("device.conf");
+        if !conf_path.is_file() {
+            return Err(DeviceError::NotFound(name.to_string()));
+        }
+        let text = fs::read_to_string(&conf_path)?;
+        DeviceInstance::parse_conf(&dir, &text)
+    }
+
+    pub fn list(&self) -> Result<Vec<DeviceInstance>> {
+        if !self.root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let conf = path.join("device.conf");
+            if path.is_dir() && conf.is_file() {
+                let text = fs::read_to_string(&conf)?;
+                if let Ok(inst) = DeviceInstance::parse_conf(&path, &text) {
+                    out.push(inst);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub fn clone_device(&self, src_name: &str, dst_name: &str) -> Result<DeviceInstance> {
+        let src = self.get(src_name)?;
+        let (dst_slug, dst_dir) = self.device_dir(dst_name)?;
+        if dst_dir.exists() {
+            return Err(DeviceError::AlreadyExists(dst_name.to_string()));
+        }
+        copy_dir_recursive(&src.dir, &dst_dir)?;
+        let mut cloned = src;
+        cloned.name = dst_name.trim().to_string();
+        cloned.slug = dst_slug;
+        cloned.dir = dst_dir.clone();
+        fs::write(dst_dir.join("device.conf"), cloned.format_conf())?;
+        Ok(cloned)
+    }
+
+    pub fn rename(&self, old_name: &str, new_name: &str) -> Result<DeviceInstance> {
+        let mut inst = self.get(old_name)?;
+        let (new_slug, new_dir) = self.device_dir(new_name)?;
+        if new_dir != inst.dir && new_dir.exists() {
+            return Err(DeviceError::AlreadyExists(new_name.to_string()));
+        }
+        if new_dir != inst.dir {
+            fs::rename(&inst.dir, &new_dir)?;
+        }
+        inst.name = new_name.trim().to_string();
+        inst.slug = new_slug;
+        inst.dir = new_dir.clone();
+        fs::write(new_dir.join("device.conf"), inst.format_conf())?;
+        Ok(inst)
+    }
+
+    pub fn erase(&self, name: &str) -> Result<()> {
+        let inst = self.get(name)?;
+        for sub in [inst.apps_dir(), inst.data_dir(), inst.screenshots_dir()] {
+            if sub.exists() {
+                fs::remove_dir_all(&sub)?;
+            }
+            fs::create_dir_all(&sub)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, name: &str) -> Result<()> {
+        let inst = self.get(name)?;
+        fs::remove_dir_all(&inst.dir)?;
+        Ok(())
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("nyawit-device-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn create_clone_rename_erase_delete_isolated() {
+        let root = temp_root("lifecycle");
+        let mgr = DeviceManager::new(&root);
+
+        let d1 = mgr.create("Pixel 7", 33, DeviceProfile::Phone).unwrap();
+        assert_eq!((d1.width, d1.height, d1.api_level), (360, 640, 33));
+        fs::write(d1.data_dir().join("state.txt"), b"pixel-data").unwrap();
+
+        let d2 = mgr.clone_device("Pixel 7", "Tablet Copy").unwrap();
+        assert_eq!(
+            fs::read_to_string(d2.data_dir().join("state.txt")).unwrap(),
+            "pixel-data"
+        );
+        // Mutating d2 must not affect d1.
+        fs::write(d2.data_dir().join("state.txt"), b"tablet-data").unwrap();
+        assert_eq!(
+            fs::read_to_string(d1.data_dir().join("state.txt")).unwrap(),
+            "pixel-data"
+        );
+
+        let renamed = mgr.rename("Tablet Copy", "Pixel Tab").unwrap();
+        assert_eq!(renamed.name, "Pixel Tab");
+        assert_eq!(mgr.list().unwrap().len(), 2);
+
+        mgr.erase("Pixel Tab").unwrap();
+        assert!(!renamed.data_dir().join("state.txt").exists());
+        assert!(d1.data_dir().join("state.txt").exists());
+
+        mgr.delete("Pixel Tab").unwrap();
+        assert_eq!(mgr.list().unwrap().len(), 1);
+
+        let tab = mgr.create("Pad 33", 33, DeviceProfile::Tablet).unwrap();
+        assert_eq!((tab.width, tab.height, tab.dpi), (800, 1280, 240));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

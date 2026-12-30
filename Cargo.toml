@@ -1,0 +1,14 @@
+﻿[workspace]
+resolver = "2"
+members = ["crates/dex", "crates/vm", "crates/nyctl", "crates/apk", "crates/gfx", "crates/engine", "crates/adb", "crates/ndk", "crates/audio", "crates/jdwp", "crates/device", "crates/image"]
+default-members = ["crates/nyctl"]
+exclude = ["crates/dex/fuzz"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.lints.clippy]
+all = "warn"
+

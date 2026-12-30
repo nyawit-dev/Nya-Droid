@@ -1,0 +1,12 @@
+/target
+.tmp-fase0/
+examples/.build-tmp/
+examples/apk-sample/.build-tmp/
+examples/fase2/.build-tmp/
+examples/fase3/.build-tmp/
+framework/.build-tmp/
+fase2-out.txt
+.nyawit/
+.tmp-*
+examples/**/classes/
+*.class

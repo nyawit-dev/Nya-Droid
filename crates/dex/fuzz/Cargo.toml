@@ -1,0 +1,24 @@
+[package]
+name = "dex-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dex = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "parse_dex"
+path = "fuzz_targets/parse_dex.rs"
+test = false
+doc = false
+
+[profile.release]
+debug = 1
+opt-level = 1
+
+[workspace]
