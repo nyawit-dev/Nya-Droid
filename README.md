@@ -2,7 +2,6 @@
 
 Runtime Android native berbasis Rust untuk macOS, Windows, dan Linux —
 menjalankan APK sebagai proses native tanpa VM/kernel tamu.
-Rancangan lengkap: [`plan-lengkap-nyawitdroid-android-runtime-rust.md`](plan-lengkap-nyawitdroid-android-runtime-rust.md).
 
 ## Status: Fase 0–8 (core workspace lengkap, 12 crate)
 
