@@ -122,12 +122,12 @@ impl AndroidSkin {
                 nav_pill_width: 128.0,
             },
             33 => Self {
-                // Android 13: themed icons arrive, plum tonal accent.
+                // Android 13: sage/forest Material You themed icons matching reference.
                 api: 33,
                 release: "13",
-                era: "Material You themed icons",
-                accent: 0xFF8E_5EA2,
-                accent_soft: 0xFFF0_DCF5,
+                era: "Material You sage",
+                accent: 0xFF0B_5D38,
+                accent_soft: 0xFFCF_EAD8,
                 icon_shape: IconShape::Squircle,
                 themed_icons: true,
                 qs_style: QsStyle::LargePills,
@@ -401,18 +401,20 @@ fn era_palette(api: u32, dark: bool) -> [[f32; 3]; 5] {
             hex(0xAECDF0),
         ],
         (33, true) => [
-            hex(0x201A2E),
-            hex(0x2A2138),
-            hex(0x7A5C9E),
-            hex(0x9E7AB8),
-            hex(0x5C7A9E),
+            // Organic sage-green silk wallpaper matching user reference image 2
+            hex(0x28352D),
+            hex(0x1E2922),
+            hex(0x52695B),
+            hex(0x88A090),
+            hex(0x3D5245),
         ],
         (33, false) => [
-            hex(0xF6EEFA),
-            hex(0xEDE7F6),
-            hex(0xC9A8DC),
-            hex(0xB39DDB),
-            hex(0x9FA8DA),
+            // Organic sage-green silk wallpaper (light host / guest theme)
+            hex(0x314037),
+            hex(0x232F28),
+            hex(0x6C8274),
+            hex(0xA6B8AA),
+            hex(0x475A4E),
         ],
         (34, true) => [
             hex(0x160E2E),

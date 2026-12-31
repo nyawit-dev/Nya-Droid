@@ -159,6 +159,8 @@ fn hidpi_2x_m3e_home_screen_and_settings() {
         Vec::<u8>::new(),
     );
     session.set_render_scale(2.0);
+    // Static demo captures must show settled screens (zero mid-transition overlap).
+    session.sensors.reduce_motion = true;
     let fb = session.draw_frame().expect("draw dark 2x home");
     assert_eq!((fb.width, fb.height), (720, 1280));
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");

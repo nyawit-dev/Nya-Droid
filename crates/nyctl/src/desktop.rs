@@ -48,6 +48,7 @@ impl DesktopRect {
         self.x + self.w * 0.5
     }
 
+    #[allow(dead_code)]
     pub fn center_y(&self) -> f32 {
         self.y + self.h * 0.5
     }
@@ -126,11 +127,13 @@ impl DesktopTheme {
         *self = self.toggled();
     }
 
+    #[allow(dead_code)]
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
     }
 
     /// Short label for menus/toasts: `"Dark"` or `"Light"`.
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Dark => "Dark",
@@ -243,6 +246,7 @@ impl ZoomPreset {
     }
 
     /// Previous preset in cycle order, wrapping from 50% back to `Fit`.
+    #[allow(dead_code)]
     pub fn prev(self) -> Self {
         let i = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
         Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
@@ -251,12 +255,14 @@ impl ZoomPreset {
     /// Concrete scale factor for a device of `dev_w`x`dev_h` logical pixels
     /// inside an available area of `avail_w`x`avail_h` (window minus
     /// toolbar/bezel padding). Fixed presets ignore the area.
+    #[allow(dead_code)]
     pub fn effective_factor(self, avail_w: f32, avail_h: f32, dev_w: f32, dev_h: f32) -> f32 {
         self.factor()
             .unwrap_or_else(|| fit_factor(avail_w, avail_h, dev_w, dev_h))
     }
 
     /// On-window device size `(w, h)` in logical pixels for this preset.
+    #[allow(dead_code)]
     pub fn scaled_size(self, avail_w: f32, avail_h: f32, dev_w: f32, dev_h: f32) -> (f32, f32) {
         let f = self.effective_factor(avail_w, avail_h, dev_w, dev_h);
         (dev_w * f, dev_h * f)
@@ -266,6 +272,7 @@ impl ZoomPreset {
 /// Scale factor that fits a `dev_w`x`dev_h` device inside an
 /// `avail_w`x`avail_h` area, preserving aspect ratio. Degenerate or
 /// non-finite inputs yield `1.0` so callers never divide by zero.
+#[allow(dead_code)]
 pub fn fit_factor(avail_w: f32, avail_h: f32, dev_w: f32, dev_h: f32) -> f32 {
     if !(avail_w.is_finite() && avail_h.is_finite() && dev_w.is_finite() && dev_h.is_finite())
         || avail_w <= 0.0
@@ -348,6 +355,7 @@ impl RotationAnimation {
     }
 
     /// An already-finished animation (initial state before any rotation).
+    #[allow(dead_code)]
     pub fn finished() -> Self {
         Self::new_at(Instant::now(), Duration::ZERO, false)
     }
@@ -378,6 +386,7 @@ impl RotationAnimation {
     }
 
     /// Eased progress at `now`, `0.0..=1.0`.
+    #[allow(dead_code)]
     pub fn eased_progress_at(&self, now: Instant) -> f32 {
         ease_in_out_cubic(self.progress_at(now))
     }
@@ -393,6 +402,7 @@ impl RotationAnimation {
     /// True once the animation has passed its midpoint: the moment to swap
     /// the device width/height in layout while scale/alpha mask the jump.
     /// Immediately true under reduce-motion.
+    #[allow(dead_code)]
     pub fn swap_ready_at(&self, now: Instant) -> bool {
         self.eased_progress_at(now) >= 0.5
     }

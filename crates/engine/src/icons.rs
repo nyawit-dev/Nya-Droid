@@ -114,9 +114,21 @@ pub fn draw_browser_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
 }
 
 pub fn draw_wifi_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
-    fb.fill_circle(cx, cy + 4.5, 1.8, color);
-    fb.stroke_circle(cx, cy + 2.5, 5.0, 1.5, color);
-    fb.stroke_circle(cx, cy + 2.0, 8.2, 1.2, color);
+    // Crisp Wi-Fi fan: bottom dot + two upper curved arcs (no concentric full circles).
+    let origin_y = cy + 5.2;
+    fb.fill_circle(cx, origin_y, 1.7, color);
+    for (r, w) in [(5.2f32, 1.7f32), (8.8f32, 1.6f32)] {
+        let segs = 10;
+        let a0 = -std::f32::consts::FRAC_PI_2 - 0.78;
+        let a1 = -std::f32::consts::FRAC_PI_2 + 0.78;
+        let mut prev = (cx + a0.cos() * r, origin_y + a0.sin() * r);
+        for i in 1..=segs {
+            let a = a0 + (a1 - a0) * (i as f32 / segs as f32);
+            let pt = (cx + a.cos() * r, origin_y + a.sin() * r);
+            fb.draw_line(prev.0, prev.1, pt.0, pt.1, w, color);
+            prev = pt;
+        }
+    }
 }
 
 pub fn draw_bt_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {

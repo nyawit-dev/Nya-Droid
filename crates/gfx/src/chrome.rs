@@ -55,42 +55,40 @@ impl ChromeTheme {
     pub fn palette(self) -> ChromePalette {
         match self {
             Self::Dark => ChromePalette {
-                desk_top: 0xFF15_1820,
-                desk_bottom: 0xFF0E_1016,
-                toolbar: 0xFF1B_1E27,
-                toolbar_border: 0xFF2C_323F,
-                panel: 0xFF1E_222E,
-                panel_border: 0xFF39_4152,
-                text_primary: 0xFFF1_F5F9,
-                text_secondary: 0xFFA8_B3C7,
-                accent: 0xFF58_5CEB,
+                // JetBrains New UI / Android Studio neutral charcoal tokens
+                desk_top: 0xFF1E_1F22,
+                desk_bottom: 0xFF19_1A1D,
+                toolbar: 0xFF2B_2D30,
+                toolbar_border: 0xFF39_3B40,
+                panel: 0xFF2B_2D30,
+                panel_border: 0xFF39_3B40,
+                text_primary: 0xFFDF_E1E5,
+                text_secondary: 0xFFA6_ABB3,
+                accent: 0xFF2E_65D6,
                 accent_text: 0xFFFF_FFFF,
-                button_hover: 0xFF2A_2F3D,
-                button_active: 0xFF58_5CEB,
-                bezel: 0xFF23_2733,
-                bezel_highlight: 0x59FF_FFFF,
-                shadow: 0x4D00_0000,
+                button_hover: 0xFF35_373B,
+                button_active: 0xFF2E_436E,
+                bezel: 0xFF11_1318,
+                bezel_highlight: 0x4DFF_FFFF,
+                shadow: 0x5900_0000,
             },
             Self::Light => ChromePalette {
-                desk_top: 0xFFE9_ECF4,
-                desk_bottom: 0xFFDA_E0ED,
-                toolbar: 0xFFF7_F8FB,
-                toolbar_border: 0xFFD2_D9E6,
-                // Solid white panel with dark text: the old menu reused
-                // near-white dark-theme text here and was unreadable.
+                // Exact Sage / Forest / Pure White palette from user reference images.
+                desk_top: 0xFFFF_FFFF,
+                desk_bottom: 0xFFFF_FFFF,
+                toolbar: 0xFFFF_FFFF,
+                toolbar_border: 0xFFD5_E2DA,
                 panel: 0xFFFF_FFFF,
-                panel_border: 0xFFC9_D2E2,
-                text_primary: 0xFF17_202E,
-                text_secondary: 0xFF47_5569,
-                accent: 0xFF4F_46E5,
+                panel_border: 0xFFC9_DBD0,
+                text_primary: 0xFF14_231B,
+                text_secondary: 0xFF4B_5F53,
+                accent: 0xFF0B_5D38,
                 accent_text: 0xFFFF_FFFF,
-                button_hover: 0xFFE2_E7F1,
-                button_active: 0xFF4F_46E5,
-                // The device frame stays dark in both themes, like real
-                // hardware; only the desk around it changes.
-                bezel: 0xFF23_2733,
-                bezel_highlight: 0x59FF_FFFF,
-                shadow: 0x330F_172A,
+                button_hover: 0xFFE8_F1EB,
+                button_active: 0xFF0B_5D38,
+                bezel: 0xFF26_2E29,
+                bezel_highlight: 0x1CFF_FFFF,
+                shadow: 0x1E0F_1D15,
             },
         }
     }
@@ -185,9 +183,19 @@ pub fn screen_corner_radius(screen_w: f32) -> f32 {
     (screen_w * 0.085).clamp(16.0, 40.0)
 }
 
-/// Punch-hole radius proportional to screen width.
+/// Punch-hole radius proportional to screen width — single source of truth
+/// shared by host bezel chrome and guest status bar (bezel-off/headless) so
+/// the camera cutout keeps identical proportions at every zoom & device size.
 pub fn punch_hole_radius(screen_w: f32) -> f32 {
-    (screen_w * 0.013).clamp(3.5, 6.0)
+    (screen_w * 0.0195).clamp(4.5, 9.0)
+}
+
+/// Vertical center of the punch-hole camera inside a guest screen box
+/// `(screen_y, screen_w)` displaying a `dev_w`-logical-pixel guest. Matches
+/// the exact center line of the guest status bar at any zoom factor.
+pub fn punch_hole_center_y(screen_y: f32, screen_w: f32, dev_w: f32) -> f32 {
+    let scale = screen_w / dev_w.max(1.0);
+    screen_y + STATUS_BAR_H * 0.5 * scale
 }
 
 /// Toolbar actions, drawn as icons (tooltips carry the words).
@@ -299,12 +307,12 @@ impl ChromeLayout {
         } else {
             0.0
         };
-        // One punch-hole, host-owned, portrait only. Tablets and
-        // landscape have no centered cutout to draw.
+        // One punch-hole, host-owned, portrait only. Sized and vertically
+        // aligned to the exact scaled center of the guest status bar.
         let punch_hole = if show_bezel && screen_h > screen_w {
             Some((
                 screen.center_x(),
-                screen.y + 14.0,
+                punch_hole_center_y(screen.y, screen_w, dev_w),
                 punch_hole_radius(screen_w),
             ))
         } else {
@@ -633,37 +641,868 @@ pub fn draw_bezel(fb: &mut Framebuffer, layout: &ChromeLayout, theme: ChromeThem
     }
     let p = theme.palette();
     let b = layout.bezel;
-    // Soft shadow under the device.
-    for i in 0..4 {
-        let expand = 3.0 + i as f32 * 4.0;
-        let alpha = [46u8, 34, 22, 12][i];
+    // Subtle downward-offset drop shadow matching Reference Image 2 (never a fat gray ring).
+    for (i, &(expand, dy, alpha)) in [(2.0f32, 8.0f32, 24u8), (6.0, 12.0, 14), (12.0, 18.0, 7)].iter().enumerate() {
+        let _ = i;
         let shadow = (p.shadow & 0x00FF_FFFF) | ((alpha as u32) << 24);
         fb.fill_round_rect_alpha(
             b.x - expand,
-            b.y - expand + 6.0,
+            b.y - expand * 0.4 + dy,
             b.w + expand * 2.0,
-            b.h + expand * 2.0,
+            b.h + expand * 1.4,
             layout.bezel_radius + expand,
             shadow,
         );
     }
-    // Slim hardware buttons peeking from the ring.
-    let btn = 0xFF3A_4152;
-    fb.fill_round_rect(b.x - 2.0, b.y + b.h * 0.16, 3.0, 30.0, 1.5, btn);
-    fb.fill_round_rect(b.x - 2.0, b.y + b.h * 0.16 + 38.0, 3.0, 30.0, 1.5, btn);
-    fb.fill_round_rect(b.x + b.w - 1.0, b.y + b.h * 0.20, 3.0, 44.0, 1.5, btn);
-    // The one ring.
+    // Slim hardware buttons matching real Pixel layout:
+    // Power button on right top, Volume rocker right below it on right.
+    let btn = 0xFF56_605A;
+    fb.fill_round_rect(b.x + b.w - 1.0, b.y + b.h * 0.21, 3.5, 36.0, 1.5, btn);
+    fb.fill_round_rect(b.x + b.w - 1.0, b.y + b.h * 0.29, 3.5, 68.0, 1.5, btn);
+    // Matte olive-charcoal outer bezel frame + subtle inner bevel rim.
     fb.fill_round_rect(b.x, b.y, b.w, b.h, layout.bezel_radius, p.bezel);
-    // Hairline highlight along the top edge only.
     fb.stroke_round_rect(
         b.x + 0.5,
         b.y + 0.5,
         b.w - 1.0,
         b.h - 1.0,
         layout.bezel_radius,
-        0.8,
+        1.0,
         p.bezel_highlight,
     );
+}
+
+/// Draw subtle macOS-style window traffic light dots.
+pub fn draw_macos_dots(fb: &mut Framebuffer, x: f32, y: f32) {
+    fb.fill_circle(x, y, 5.2, 0xFFFF_5F57);
+    fb.fill_circle(x + 18.0, y, 5.2, 0xFFFE_BC2E);
+    fb.fill_circle(x + 36.0, y, 5.2, 0xFF28_C840);
+}
+
+/// Draw a tiny outline device form-factor icon (Phone / Tablet / Fold / Watch).
+pub fn draw_form_icon(fb: &mut Framebuffer, cx: f32, cy: f32, kind: u8, color: u32) {
+    match kind {
+        1 => {
+            // Tablet
+            fb.stroke_round_rect(cx - 6.5, cy - 5.0, 13.0, 10.0, 2.0, 1.3, color);
+            fb.fill_circle(cx - 4.2, cy, 0.7, color);
+        }
+        2 => {
+            // Foldable
+            fb.stroke_round_rect(cx - 5.8, cy - 5.8, 11.6, 11.6, 2.0, 1.3, color);
+            fb.draw_line(cx, cy - 5.0, cx, cy + 5.0, 1.0, color);
+        }
+        3 => {
+            // Watch
+            fb.stroke_circle(cx, cy, 4.4, 1.3, color);
+            fb.draw_line(cx - 2.4, cy - 6.5, cx + 2.4, cy - 6.5, 1.4, color);
+            fb.draw_line(cx - 2.4, cy + 6.5, cx + 2.4, cy + 6.5, 1.4, color);
+        }
+        _ => {
+            // Phone
+            fb.stroke_round_rect(cx - 4.0, cy - 6.5, 8.0, 13.0, 2.0, 1.3, color);
+            fb.fill_circle(cx, cy - 4.3, 0.7, color);
+        }
+    }
+}
+
+/// Draw a crisp small magnifying glass search icon.
+pub fn draw_mini_search(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_circle(cx - 1.2, cy - 1.2, 4.0, 1.3, color);
+    fb.draw_line(cx + 1.8, cy + 1.8, cx + 4.8, cy + 4.8, 1.4, color);
+}
+
+/// Draw one white floating pill capsule with subtle sage border and shadow.
+pub fn draw_floating_capsule(fb: &mut Framebuffer, rect: ChromeRect) {
+    fb.fill_round_rect_alpha(
+        rect.x,
+        rect.y + 1.5,
+        rect.w,
+        rect.h,
+        rect.h * 0.5,
+        0x120F_1D15,
+    );
+    fb.fill_round_rect(rect.x, rect.y, rect.w, rect.h, rect.h * 0.5, 0xFFFF_FFFF);
+    fb.stroke_round_rect(rect.x, rect.y, rect.w, rect.h, rect.h * 0.5, 1.0, 0xFFD0_DDD4);
+}
+
+/// Unified left sage sidebar entry (shared by Device Manager & Simulator window).
+#[derive(Debug, Clone)]
+pub struct SidebarDevice<'a> {
+    pub name: &'a str,
+    pub subtitle: &'a str,
+    pub version: &'a str,
+    pub form_kind: u8,
+    pub selected: bool,
+    pub active: bool,
+}
+
+/// Draw the unified `#EEF5F0` left sidebar matching the reference images.
+pub fn draw_sage_sidebar(
+    fb: &mut Framebuffer,
+    sidebar_w: f32,
+    win_h: f32,
+    search_text: &str,
+    devices: &[SidebarDevice<'_>],
+) -> (ChromeRect, ChromeRect, ChromeRect) {
+    let sb_bg = 0xFFEE_F5F0;
+    let sb_border = 0xFFD5_E2DA;
+    let ink = 0xFF14_231B;
+    let muted = 0xFF5A_6E61;
+    let sel_bg = 0xFFDC_E8DF;
+
+    fb.fill_rect(0.0, 0.0, sidebar_w, win_h, sb_bg);
+    fb.fill_rect(sidebar_w - 1.0, 0.0, sidebar_w, win_h, sb_border);
+
+    // Top bar: macOS dots + `[ + | filter ]` pill + circular `[ ◧ ]`
+    draw_macos_dots(fb, 20.0, 26.0);
+    let add_group = ChromeRect {
+        x: sidebar_w - 104.0,
+        y: 11.0,
+        w: 58.0,
+        h: 30.0,
+    };
+    draw_floating_capsule(fb, add_group);
+    // Plus icon
+    let (px, py) = (add_group.x + 17.0, add_group.center_y());
+    fb.draw_line(px - 4.5, py, px + 4.5, py, 1.4, ink);
+    fb.draw_line(px, py - 4.5, px, py + 4.5, 1.4, ink);
+    // Filter icon
+    let (fx, fy) = (add_group.x + 42.0, add_group.center_y());
+    fb.draw_line(fx - 5.0, fy - 3.0, fx + 5.0, fy - 3.0, 1.3, ink);
+    fb.draw_line(fx - 3.2, fy, fx + 3.2, fy, 1.3, ink);
+    fb.draw_line(fx - 1.6, fy + 3.0, fx + 1.6, fy + 3.0, 1.3, ink);
+
+    let toggle_btn = ChromeRect {
+        x: sidebar_w - 40.0,
+        y: 11.0,
+        w: 30.0,
+        h: 30.0,
+    };
+    draw_floating_capsule(fb, toggle_btn);
+    fb.stroke_round_rect(toggle_btn.x + 8.5, toggle_btn.y + 9.0, 13.0, 12.0, 2.5, 1.3, ink);
+    fb.draw_line(toggle_btn.x + 13.0, toggle_btn.y + 9.0, toggle_btn.x + 13.0, toggle_btn.y + 21.0, 1.1, ink);
+
+    // Search pill
+    let search_rect = ChromeRect {
+        x: 12.0,
+        y: 54.0,
+        w: sidebar_w - 24.0,
+        h: 28.0,
+    };
+    fb.fill_round_rect(search_rect.x, search_rect.y, search_rect.w, search_rect.h, 14.0, 0xFFFF_FFFF);
+    fb.stroke_round_rect(search_rect.x, search_rect.y, search_rect.w, search_rect.h, 14.0, 1.0, 0xFFC8_D7CD);
+    draw_mini_search(fb, search_rect.x + 14.0, search_rect.center_y(), muted);
+    let shown = if search_text.is_empty() {
+        "Cari perangkat..."
+    } else {
+        search_text
+    };
+    fb.draw_text(shown, search_rect.x + 26.0, search_rect.center_y() + 3.8, 11.0, if search_text.is_empty() { muted } else { ink });
+
+    // Section header
+    fb.draw_text("Tersedia", 16.0, 106.0, 11.0, muted);
+
+    // Device list rows
+    for (i, d) in devices.iter().enumerate() {
+        let ry = 116.0 + i as f32 * 44.0;
+        let row = ChromeRect {
+            x: 8.0,
+            y: ry,
+            w: sidebar_w - 16.0,
+            h: 40.0,
+        };
+        if d.selected {
+            fb.fill_round_rect(row.x, row.y, row.w, row.h, 10.0, sel_bg);
+        }
+        // Circular white icon badge
+        let icx = row.x + 20.0;
+        let icy = row.center_y();
+        fb.fill_circle(icx, icy, 13.5, 0xFFFF_FFFF);
+        fb.stroke_circle(icx, icy, 13.5, 0.9, 0xFFD0_DDD4);
+        draw_form_icon(fb, icx, icy, d.form_kind, if d.active { 0xFF0B_5D38 } else { ink });
+
+        let vw = fb.measure_text(d.version, 10.0);
+        let max_w = (row.w - 50.0 - vw - 10.0).max(40.0);
+        let name = super::home::truncate_label(fb, d.name, 11.5, max_w);
+        fb.draw_text(&name, row.x + 40.0, row.y + 17.0, 11.5, ink);
+        let sub = super::home::truncate_label(fb, d.subtitle, 9.8, max_w);
+        fb.draw_text(&sub, row.x + 40.0, row.y + 30.0, 9.8, muted);
+        fb.draw_text(d.version, row.x + row.w - 10.0 - vw, row.center_y() + 3.5, 10.0, muted);
+    }
+
+    (add_group, toggle_btn, search_rect)
+}
+
+/// Draw the Image-2 floating bottom capsule dock beneath the device bezel:
+/// `[ ← | ○ | ⊞ | 📷 | ⊙ ]` plus separate circular `[ ↻ ]` rotate button.
+pub fn draw_bottom_emulator_dock(
+    fb: &mut Framebuffer,
+    center_x: f32,
+    bottom_y: f32,
+) -> [ChromeRect; 6] {
+    let ink = 0xFF14_231B;
+    let sep = 0xFFD5_E2DA;
+    let main_w = 186.0;
+    let h = 38.0;
+    let gap = 10.0;
+    let total_w = main_w + gap + h;
+    let x0 = center_x - total_w * 0.5;
+    let main_pill = ChromeRect {
+        x: x0,
+        y: bottom_y,
+        w: main_w,
+        h,
+    };
+    draw_floating_capsule(fb, main_pill);
+
+    // Subtle divider between nav (3 icons) and tools (2 icons)
+    let div_x = x0 + 111.0;
+    fb.fill_rect(div_x, bottom_y + 10.0, div_x + 1.0, bottom_y + h - 10.0, sep);
+
+    let centers = [
+        (x0 + 24.0, bottom_y + h * 0.5),
+        (x0 + 58.0, bottom_y + h * 0.5),
+        (x0 + 92.0, bottom_y + h * 0.5),
+        (x0 + 132.0, bottom_y + h * 0.5),
+        (x0 + 166.0, bottom_y + h * 0.5),
+    ];
+    // Back arrow
+    let (bx, by) = centers[0];
+    fb.draw_line(bx - 5.0, by, bx + 5.0, by, 1.4, ink);
+    fb.draw_line(bx - 5.0, by, bx - 1.5, by - 3.5, 1.4, ink);
+    fb.draw_line(bx - 5.0, by, bx - 1.5, by + 3.5, 1.4, ink);
+    // Home circle
+    fb.stroke_circle(centers[1].0, centers[1].1, 5.2, 1.5, ink);
+    // Recents grid (2x2 dots/squares like Image 2)
+    let (rx, ry) = centers[2];
+    for dx in [-3.5f32, 0.0, 3.5] {
+        for dy in [-3.5f32, 0.0, 3.5] {
+            fb.fill_circle(rx + dx, ry + dy, 1.1, ink);
+        }
+    }
+    // Screenshot frame icon
+    let (sx, sy) = centers[3];
+    fb.stroke_round_rect(sx - 6.0, sy - 4.5, 12.0, 9.0, 2.0, 1.4, ink);
+    fb.stroke_circle(sx, sy, 2.2, 1.2, ink);
+    // Power / Record circle
+    let (px, py) = centers[4];
+    fb.stroke_circle(px, py, 5.2, 1.4, ink);
+    fb.fill_circle(px, py, 2.0, ink);
+
+    // Separate circular Rotate button (clean phone-rotate icon matching Image 2)
+    let rot_pill = ChromeRect {
+        x: x0 + main_w + gap,
+        y: bottom_y,
+        w: h,
+        h,
+    };
+    draw_floating_capsule(fb, rot_pill);
+    let (rcx, rcy) = (rot_pill.center_x(), rot_pill.center_y());
+    fb.stroke_round_rect(rcx - 3.8, rcy - 5.5, 7.6, 11.0, 1.8, 1.3, ink);
+    // Tiny top-right and bottom-left rotation arcs
+    fb.draw_line(rcx + 3.0, rcy - 6.8, rcx + 6.2, rcy - 4.0, 1.2, ink);
+    fb.draw_line(rcx + 6.2, rcy - 4.0, rcx + 4.4, rcy - 1.8, 1.2, ink);
+    fb.draw_line(rcx - 3.0, rcy + 6.8, rcx - 6.2, rcy + 4.0, 1.2, ink);
+    fb.draw_line(rcx - 6.2, rcy + 4.0, rcx - 4.4, rcy + 1.8, 1.2, ink);
+
+    [
+        ChromeRect { x: x0 + 8.0, y: bottom_y, w: 32.0, h },
+        ChromeRect { x: x0 + 42.0, y: bottom_y, w: 32.0, h },
+        ChromeRect { x: x0 + 76.0, y: bottom_y, w: 32.0, h },
+        ChromeRect { x: x0 + 116.0, y: bottom_y, w: 32.0, h },
+        ChromeRect { x: x0 + 150.0, y: bottom_y, w: 32.0, h },
+        rot_pill,
+    ]
+}
+
+/// Width of the collapsible left sage sidebar in the Image-2 simulator shell.
+pub const SIM_SIDEBAR_W: f32 = 210.0;
+/// Height of the white header strip above the device canvas in the Image-2 shell.
+pub const SIM_HEADER_H: f32 = 58.0;
+/// Space reserved beneath the device bezel for the floating bottom capsule dock.
+pub const SIM_DOCK_AREA_H: f32 = 72.0;
+
+/// Actions inside the 4 top-right floating white capsules in the Image-2 shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimHeaderAction {
+    Keyboard,
+    Touch,
+    ZoomOut,
+    ZoomFit,
+    ZoomActual,
+    ZoomIn,
+    Bezel,
+    Features,
+    Theme,
+    Screenshot,
+    Info,
+}
+
+/// Actions inside the bottom floating capsule dock + rotate circle in Image 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimDockAction {
+    Back,
+    Home,
+    Recents,
+    Screenshot,
+    Power,
+    Rotate,
+}
+
+/// Compute bezel/screen/punch-hole geometry centered inside the Image-2 white
+/// canvas region (`sidebar_w..win_w`, `SIM_HEADER_H..win_h - SIM_DOCK_AREA_H`).
+pub fn compute_sim_canvas_chrome(
+    win_w: f32,
+    win_h: f32,
+    sidebar_w: f32,
+    dev_w: f32,
+    dev_h: f32,
+    show_bezel: bool,
+) -> ChromeLayout {
+    let win_w = win_w.max(sidebar_w + 260.0);
+    let win_h = win_h.max(SIM_HEADER_H + SIM_DOCK_AREA_H + 220.0);
+    let dev_w = dev_w.max(1.0);
+    let dev_h = dev_h.max(1.0);
+    let pad_x = 40.0;
+    let pad_y = 22.0;
+    let canvas_w = (win_w - sidebar_w).max(200.0);
+    let avail_w = (canvas_w - pad_x * 2.0).max(100.0);
+    let avail_h = (win_h - SIM_HEADER_H - SIM_DOCK_AREA_H - pad_y * 2.0).max(120.0);
+    let aspect = dev_w / dev_h;
+    let (mut screen_w, mut screen_h) = if avail_w / avail_h > aspect {
+        (avail_h * aspect, avail_h)
+    } else {
+        (avail_w, avail_w / aspect)
+    };
+    let thickness = if show_bezel {
+        bezel_thickness(screen_w)
+    } else {
+        0.0
+    };
+    if show_bezel {
+        let fit = ((avail_w - thickness * 2.0) / screen_w)
+            .min((avail_h - thickness * 2.0) / screen_h)
+            .clamp(0.1, 1.0);
+        screen_w *= fit;
+        screen_h *= fit;
+    }
+    let total_w = screen_w + thickness * 2.0;
+    let total_h = screen_h + thickness * 2.0;
+    let bezel_x = sidebar_w + (canvas_w - total_w) * 0.5;
+    let bezel_y = SIM_HEADER_H + pad_y + (avail_h - total_h) * 0.5;
+    let screen = ChromeRect {
+        x: bezel_x + thickness,
+        y: bezel_y + thickness,
+        w: screen_w,
+        h: screen_h,
+    };
+    let screen_radius = if show_bezel {
+        screen_corner_radius(screen_w)
+    } else {
+        0.0
+    };
+    let punch_hole = if show_bezel && screen_h > screen_w {
+        Some((
+            screen.center_x(),
+            punch_hole_center_y(screen.y, screen_w, dev_w),
+            punch_hole_radius(screen_w),
+        ))
+    } else {
+        None
+    };
+    ChromeLayout {
+        win_w,
+        win_h,
+        toolbar: ChromeRect {
+            x: sidebar_w,
+            y: 0.0,
+            w: canvas_w,
+            h: SIM_HEADER_H,
+        },
+        bezel: ChromeRect {
+            x: bezel_x,
+            y: bezel_y,
+            w: total_w,
+            h: total_h,
+        },
+        screen,
+        bezel_thickness: thickness,
+        screen_radius,
+        bezel_radius: screen_radius + thickness,
+        punch_hole,
+    }
+}
+
+/// Draw the 4 right-aligned floating white capsule pill groups matching Image 2:
+/// `[ Keyboard | Touch ]`, `[ - | Fit | Full | + ]`, `[ Bezel | ... ]`, `[ Sliders | Shot | Info ]`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sim_header_capsules(
+    fb: &mut Framebuffer,
+    canvas_x: f32,
+    canvas_w: f32,
+    show_bezel: bool,
+    guest_light: bool,
+    tools_open: bool,
+    hover: Option<SimHeaderAction>,
+) -> [(SimHeaderAction, ChromeRect); 11] {
+    use SimHeaderAction::*;
+    let ink = 0xFF14_231B;
+    let active_bg = 0xFFE3_EEE7;
+    let hover_bg = 0xFFF1_F6F3;
+    let h = 32.0;
+    let y = 13.0;
+    let gap = 8.0;
+    let g4_w = 96.0;
+    let g3_w = 66.0;
+    let g2_w = 126.0;
+    let g1_w = 66.0;
+    let right = canvas_x + canvas_w - 18.0;
+    let g4 = ChromeRect { x: right - g4_w, y, w: g4_w, h };
+    let g3 = ChromeRect { x: g4.x - gap - g3_w, y, w: g3_w, h };
+    let g2 = ChromeRect { x: g3.x - gap - g2_w, y, w: g2_w, h };
+    let g1 = ChromeRect { x: g2.x - gap - g1_w, y, w: g1_w, h };
+    for g in [g1, g2, g3, g4] {
+        draw_floating_capsule(fb, g);
+    }
+
+    let items: [(SimHeaderAction, ChromeRect, bool); 11] = [
+        (Keyboard, ChromeRect { x: g1.x + 3.0, y: y + 3.0, w: 29.0, h: 26.0 }, false),
+        (Touch, ChromeRect { x: g1.x + 34.0, y: y + 3.0, w: 29.0, h: 26.0 }, false),
+        (ZoomOut, ChromeRect { x: g2.x + 3.0, y: y + 3.0, w: 29.0, h: 26.0 }, false),
+        (ZoomFit, ChromeRect { x: g2.x + 33.0, y: y + 3.0, w: 29.0, h: 26.0 }, true),
+        (ZoomActual, ChromeRect { x: g2.x + 63.0, y: y + 3.0, w: 29.0, h: 26.0 }, false),
+        (ZoomIn, ChromeRect { x: g2.x + 93.0, y: y + 3.0, w: 29.0, h: 26.0 }, false),
+        (Bezel, ChromeRect { x: g3.x + 3.0, y: y + 3.0, w: 29.0, h: 26.0 }, show_bezel),
+        (Features, ChromeRect { x: g3.x + 34.0, y: y + 3.0, w: 29.0, h: 26.0 }, tools_open),
+        (Theme, ChromeRect { x: g4.x + 3.0, y: y + 3.0, w: 29.0, h: 26.0 }, guest_light),
+        (Screenshot, ChromeRect { x: g4.x + 33.0, y: y + 3.0, w: 29.0, h: 26.0 }, false),
+        (Info, ChromeRect { x: g4.x + 63.0, y: y + 3.0, w: 29.0, h: 26.0 }, false),
+    ];
+
+    for (act, r, is_on) in items {
+        if is_on {
+            fb.fill_round_rect(r.x, r.y, r.w, r.h, 13.0, active_bg);
+        } else if hover == Some(act) {
+            fb.fill_round_rect(r.x, r.y, r.w, r.h, 13.0, hover_bg);
+        }
+        let (cx, cy) = (r.center_x(), r.center_y());
+        match act {
+            Keyboard => {
+                fb.stroke_round_rect(cx - 6.0, cy - 4.0, 12.0, 8.0, 1.5, 1.2, ink);
+                for dx in [-3.4f32, 0.0, 3.4] {
+                    fb.fill_circle(cx + dx, cy - 1.2, 0.65, ink);
+                }
+                fb.draw_line(cx - 3.0, cy + 1.8, cx + 3.0, cy + 1.8, 1.1, ink);
+            }
+            Touch => {
+                // Pointer arrow + tap ripple arc
+                fb.draw_line(cx - 2.5, cy - 4.5, cx - 2.5, cy + 4.2, 1.3, ink);
+                fb.draw_line(cx - 2.5, cy - 4.5, cx + 3.6, cy + 1.2, 1.3, ink);
+                fb.draw_line(cx - 2.5, cy + 4.2, cx - 0.2, cy + 2.0, 1.3, ink);
+                fb.draw_line(cx - 0.2, cy + 2.0, cx + 3.6, cy + 1.2, 1.2, ink);
+                fb.stroke_circle(cx - 2.5, cy - 4.5, 2.2, 0.9, ink);
+            }
+            ZoomOut | ZoomIn => {
+                fb.stroke_circle(cx - 1.0, cy - 1.0, 4.0, 1.2, ink);
+                fb.draw_line(cx + 2.0, cy + 2.0, cx + 4.8, cy + 4.8, 1.3, ink);
+                fb.draw_line(cx - 2.8, cy - 1.0, cx + 0.8, cy - 1.0, 1.2, ink);
+                if act == ZoomIn {
+                    fb.draw_line(cx - 1.0, cy - 2.8, cx - 1.0, cy + 0.8, 1.2, ink);
+                }
+            }
+            ZoomFit | ZoomActual => {
+                fb.stroke_round_rect(cx - 5.2, cy - 4.5, 10.4, 9.0, 1.8, 1.2, ink);
+                if act == ZoomFit {
+                    fb.stroke_round_rect(cx - 2.5, cy - 2.0, 5.0, 4.0, 0.8, 1.0, ink);
+                } else {
+                    fb.draw_line(cx - 2.2, cy, cx + 2.2, cy, 1.1, ink);
+                    fb.draw_line(cx, cy - 2.2, cx, cy + 2.2, 1.1, ink);
+                }
+            }
+            Bezel => {
+                fb.draw_line(cx - 5.0, cy + 5.0, cx - 1.0, cy + 1.0, 1.2, ink);
+                fb.draw_line(cx + 5.0, cy - 5.0, cx + 1.0, cy - 1.0, 1.2, ink);
+                fb.stroke_round_rect(cx - 2.0, cy - 2.0, 4.0, 4.0, 0.8, 1.1, ink);
+            }
+            Features => {
+                for dx in [-4.0f32, 0.0, 4.0] {
+                    fb.fill_circle(cx + dx, cy, 1.15, ink);
+                }
+            }
+            Theme => {
+                for dy in [-3.2f32, 0.0, 3.2] {
+                    fb.draw_line(cx - 5.2, cy + dy, cx + 5.2, cy + dy, 1.1, ink);
+                }
+                fb.fill_circle(cx - 2.0, cy - 3.2, 1.5, ink);
+                fb.fill_circle(cx + 2.4, cy, 1.5, ink);
+                fb.fill_circle(cx - 0.8, cy + 3.2, 1.5, ink);
+            }
+            Screenshot => {
+                fb.stroke_round_rect(cx - 5.0, cy - 5.5, 10.0, 11.0, 1.8, 1.2, ink);
+                fb.draw_line(cx - 2.8, cy - 1.8, cx + 2.8, cy - 1.8, 1.0, ink);
+                fb.draw_line(cx - 2.8, cy + 1.0, cx + 2.8, cy + 1.0, 1.0, ink);
+            }
+            Info => {
+                fb.stroke_circle(cx, cy, 5.2, 1.2, ink);
+                fb.fill_circle(cx, cy - 2.4, 0.85, ink);
+                fb.draw_line(cx, cy - 0.5, cx, cy + 3.0, 1.3, ink);
+            }
+        }
+    }
+
+    items.map(|(a, r, _)| (a, r))
+}
+
+/// Width of the collapsible right `Inspektor Developer` panel matching Reference Image 1.
+pub const DEV_INSPECTOR_W: f32 = 300.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Logcat,
+    Controls,
+    Info,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogLevelFilter {
+    #[default]
+    All,
+    Info,
+    Debug,
+    Warn,
+    Error,
+}
+
+impl LogLevelFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Info,
+            Self::Info => Self::Debug,
+            Self::Debug => Self::Warn,
+            Self::Warn => Self::Error,
+            Self::Error => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Semua Level",
+            Self::Info => "Info (I)",
+            Self::Debug => "Debug (D)",
+            Self::Warn => "Warning (W)",
+            Self::Error => "Error (E)",
+        }
+    }
+
+    pub fn matches(self, level: char) -> bool {
+        match self {
+            Self::All => true,
+            Self::Info => level == 'I',
+            Self::Debug => level == 'D',
+            Self::Warn => level == 'W',
+            Self::Error => level == 'E',
+        }
+    }
+}
+
+/// Interactive hit-rects for the `Inspektor Developer` panel header & logcat controls.
+#[derive(Debug, Clone, Copy)]
+pub struct InspectorHits {
+    pub close: ChromeRect,
+    pub tabs: [ChromeRect; 3],
+    pub filter_pill: ChromeRect,
+    pub clear_logs: ChromeRect,
+}
+
+/// One color-coded logcat row in the `Inspektor Developer` panel.
+#[derive(Debug, Clone)]
+pub struct InspectorLog<'a> {
+    pub level: char, // 'I', 'D', 'W', 'E'
+    pub tag: &'a str,
+    pub time: &'a str,
+    pub message: &'a str,
+}
+
+/// Interactive control button rects inside the `Kontrol` tab of `Inspektor Developer`.
+#[derive(Debug, Clone, Copy)]
+pub struct InspectorControlValues<'a> {
+    pub theme_label: &'a str,
+    pub battery_label: &'a str,
+    pub network_label: &'a str,
+    pub gps_label: &'a str,
+    pub anim_label: &'a str,
+}
+
+/// Draw clickable pill buttons inside the `Kontrol` tab of `Inspektor Developer`.
+/// Returns 7 button rects: `[Theme, BatMinus, BatPlus, Network, Gps, Anim, Rotate]`.
+pub fn draw_inspector_controls_interactive(
+    fb: &mut Framebuffer,
+    panel_x: f32,
+    vals: &InspectorControlValues<'_>,
+) -> [ChromeRect; 7] {
+    let bg = 0xFFEE_F5F0;
+    let border = 0xFFD5_E2DA;
+    let ink = 0xFF14_231B;
+    let muted = 0xFF5A_6E61;
+    let forest = 0xFF0B_5D38;
+    let card_x = panel_x + 16.0;
+    let card_w = DEV_INSPECTOR_W - 32.0;
+    let card_y = 98.0;
+    fb.fill_rect(panel_x + 1.0, 94.0, panel_x + DEV_INSPECTOR_W, 380.0, bg);
+    fb.fill_round_rect(card_x, card_y, card_w, 266.0, 12.0, 0xFFFF_FFFF);
+    fb.stroke_round_rect(card_x, card_y, card_w, 266.0, 12.0, 0.9, border);
+
+    let pill = |fb: &mut Framebuffer, x: f32, y: f32, w: f32, lbl: &str, solid: bool| {
+        let r = ChromeRect { x, y, w, h: 24.0 };
+        if solid {
+            fb.fill_round_rect(r.x, r.y, r.w, r.h, 12.0, forest);
+        } else {
+            fb.fill_round_rect(r.x, r.y, r.w, r.h, 12.0, 0xFFE8_F1EB);
+            fb.stroke_round_rect(r.x, r.y, r.w, r.h, 12.0, 0.9, border);
+        }
+        let tw = fb.measure_text(lbl, 10.0);
+        fb.draw_text(lbl, r.center_x() - tw * 0.5, r.center_y() + 3.4, 10.0, if solid { 0xFFFF_FFFF } else { ink });
+        r
+    };
+
+    let row_y = |i: usize| card_y + 16.0 + i as f32 * 40.0;
+    let bx = card_x + 114.0;
+    let bw = card_w - 126.0;
+
+    fb.draw_text("Tema Guest", card_x + 12.0, row_y(0) + 16.0, 10.5, muted);
+    let r_theme = pill(fb, bx, row_y(0), bw, vals.theme_label, false);
+
+    fb.draw_text("Baterai", card_x + 12.0, row_y(1) + 16.0, 10.5, muted);
+    let r_bat_m = pill(fb, bx, row_y(1), 28.0, "-", false);
+    let btw = fb.measure_text(vals.battery_label, 10.0);
+    fb.draw_text(vals.battery_label, bx + 32.0 + ((bw - 64.0) - btw) * 0.5, row_y(1) + 15.5, 10.0, ink);
+    let r_bat_p = pill(fb, bx + bw - 28.0, row_y(1), 28.0, "+", false);
+
+    fb.draw_text("Jaringan", card_x + 12.0, row_y(2) + 16.0, 10.5, muted);
+    let r_net = pill(fb, bx, row_y(2), bw, vals.network_label, false);
+
+    fb.draw_text("Lokasi GPS", card_x + 12.0, row_y(3) + 16.0, 10.5, muted);
+    let r_gps = pill(fb, bx, row_y(3), bw, vals.gps_label, false);
+
+    fb.draw_text("Animasi", card_x + 12.0, row_y(4) + 16.0, 10.5, muted);
+    let r_anim = pill(fb, bx, row_y(4), bw, vals.anim_label, false);
+
+    let r_rot = pill(fb, card_x + 12.0, row_y(5) + 4.0, card_w - 24.0, "Rotasi Layar", true);
+
+    [r_theme, r_bat_m, r_bat_p, r_net, r_gps, r_anim, r_rot]
+}
+
+/// Return the filter pill rect (`panel_x + 16, 94, 92, 22`) for `Logcat` level cycling.
+pub fn inspector_filter_rect(panel_x: f32) -> ChromeRect {
+    ChromeRect {
+        x: panel_x + 16.0,
+        y: 94.0,
+        w: 92.0,
+        h: 22.0,
+    }
+}
+
+/// Draw the `Inspektor Developer` panel with an explicit Logcat level filter label.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dev_inspector_ex(
+    fb: &mut Framebuffer,
+    panel_x: f32,
+    win_h: f32,
+    tab: InspectorTab,
+    filter: LogLevelFilter,
+    logs: &[InspectorLog<'_>],
+    device_name: &str,
+    api_level: u32,
+    resolution: &str,
+) -> InspectorHits {
+    let filtered: Vec<InspectorLog<'_>> = logs
+        .iter()
+        .filter(|l| filter.matches(l.level))
+        .cloned()
+        .collect();
+    let (close, tabs, clear_logs) = draw_dev_inspector(
+        fb,
+        panel_x,
+        win_h,
+        tab,
+        &filtered,
+        device_name,
+        api_level,
+        resolution,
+    );
+    let filter_pill = inspector_filter_rect(panel_x);
+    if tab == InspectorTab::Logcat {
+        let border = 0xFFD5_E2DA;
+        let ink = 0xFF14_231B;
+        fb.fill_round_rect(filter_pill.x, filter_pill.y, filter_pill.w, filter_pill.h, 11.0, 0xFFFF_FFFF);
+        fb.stroke_round_rect(filter_pill.x, filter_pill.y, filter_pill.w, filter_pill.h, 11.0, 0.9, border);
+        let lbl = filter.label();
+        let tw = fb.measure_text(lbl, 9.6);
+        fb.draw_text(lbl, filter_pill.center_x() - tw * 0.5, filter_pill.center_y() + 3.4, 9.6, ink);
+    }
+    InspectorHits {
+        close,
+        tabs,
+        filter_pill,
+        clear_logs,
+    }
+}
+
+/// Draw the right `#EEF5F0` `Inspektor Developer` panel matching the user's reference image:
+/// header + close circle, segmented `Logcat | Kontrol | Info` tabs, and active tab body.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dev_inspector(
+    fb: &mut Framebuffer,
+    panel_x: f32,
+    win_h: f32,
+    tab: InspectorTab,
+    logs: &[InspectorLog<'_>],
+    device_name: &str,
+    api_level: u32,
+    resolution: &str,
+) -> (ChromeRect, [ChromeRect; 3], ChromeRect) {
+    let bg = 0xFFEE_F5F0;
+    let border = 0xFFD5_E2DA;
+    let ink = 0xFF14_231B;
+    let muted = 0xFF5A_6E61;
+    let forest = 0xFF0B_5D38;
+    let soft = 0xFFE2_ECE5;
+
+    fb.fill_rect(panel_x, 0.0, panel_x + DEV_INSPECTOR_W, win_h, bg);
+    fb.fill_rect(panel_x, 0.0, panel_x + 1.0, win_h, border);
+
+    // Header: `Inspektor Developer` + circular `×`
+    fb.draw_text("Inspektor Developer", panel_x + 18.0, 32.0, 15.0, ink);
+    let close_r = ChromeRect {
+        x: panel_x + DEV_INSPECTOR_W - 40.0,
+        y: 14.0,
+        w: 26.0,
+        h: 26.0,
+    };
+    fb.fill_circle(close_r.center_x(), close_r.center_y(), 13.0, 0xFFFF_FFFF);
+    fb.stroke_circle(close_r.center_x(), close_r.center_y(), 13.0, 0.9, border);
+    let (cx, cy) = (close_r.center_x(), close_r.center_y());
+    fb.draw_line(cx - 3.8, cy - 3.8, cx + 3.8, cy + 3.8, 1.3, ink);
+    fb.draw_line(cx + 3.8, cy - 3.8, cx - 3.8, cy + 3.8, 1.3, ink);
+
+    // Segmented tabs: `Logcat | Kontrol | Info`
+    let bar = ChromeRect {
+        x: panel_x + 16.0,
+        y: 52.0,
+        w: DEV_INSPECTOR_W - 32.0,
+        h: 32.0,
+    };
+    fb.fill_round_rect(bar.x, bar.y, bar.w, bar.h, 16.0, soft);
+    let tw = (bar.w - 6.0) / 3.0;
+    let tab_rects = [
+        ChromeRect { x: bar.x + 3.0, y: bar.y + 3.0, w: tw, h: bar.h - 6.0 },
+        ChromeRect { x: bar.x + 3.0 + tw, y: bar.y + 3.0, w: tw, h: bar.h - 6.0 },
+        ChromeRect { x: bar.x + 3.0 + tw * 2.0, y: bar.y + 3.0, w: tw, h: bar.h - 6.0 },
+    ];
+    for (i, (t, lbl)) in [
+        (InspectorTab::Logcat, "Logcat"),
+        (InspectorTab::Controls, "Kontrol"),
+        (InspectorTab::Info, "Info"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = tab_rects[i];
+        let active = *t == tab;
+        if active {
+            fb.fill_round_rect(r.x, r.y, r.w, r.h, r.h * 0.5, 0xFFFF_FFFF);
+            fb.stroke_round_rect(r.x, r.y, r.w, r.h, r.h * 0.5, 0.8, border);
+        }
+        let lw = fb.measure_text(lbl, 11.0);
+        fb.draw_text(lbl, r.center_x() - lw * 0.5, r.center_y() + 3.6, 11.0, if active { ink } else { muted });
+    }
+
+    let clear_r = ChromeRect {
+        x: panel_x + DEV_INSPECTOR_W - 102.0,
+        y: 94.0,
+        w: 86.0,
+        h: 22.0,
+    };
+
+    match tab {
+        InspectorTab::Logcat => {
+            // Filter pill `Semua Level` + `Bersihkan Log`
+            fb.fill_round_rect(panel_x + 16.0, 94.0, 88.0, 22.0, 11.0, 0xFFFF_FFFF);
+            fb.stroke_round_rect(panel_x + 16.0, 94.0, 88.0, 22.0, 11.0, 0.9, border);
+            fb.draw_text("Semua Level", panel_x + 26.0, 108.5, 9.8, ink);
+            fb.draw_text("Bersihkan Log", clear_r.x + 6.0, 108.5, 9.8, forest);
+
+            // White rounded log card
+            let card_y = 128.0;
+            let row_h = 48.0;
+            let card_h = (logs.len().max(1) as f32 * row_h + 14.0).min(win_h - card_y - 18.0);
+            fb.fill_round_rect(panel_x + 16.0, card_y, DEV_INSPECTOR_W - 32.0, card_h, 12.0, 0xFFFF_FFFF);
+            fb.stroke_round_rect(panel_x + 16.0, card_y, DEV_INSPECTOR_W - 32.0, card_h, 12.0, 0.9, border);
+            let mut ly = card_y + 20.0;
+            for (i, log) in logs.iter().enumerate() {
+                if ly + 22.0 > card_y + card_h {
+                    break;
+                }
+                let lvl_color = match log.level {
+                    'I' => forest,
+                    'W' => 0xFFB4_5309,
+                    'E' => 0xFFB9_1C1C,
+                    _ => ink,
+                };
+                let head = format!("{}/{}", log.level, log.tag);
+                fb.draw_text(&head, panel_x + 26.0, ly, 10.2, lvl_color);
+                let tw = fb.measure_text(log.time, 9.2);
+                fb.draw_text(log.time, panel_x + DEV_INSPECTOR_W - 26.0 - tw, ly, 9.2, muted);
+                let msg = super::home::truncate_label(fb, log.message, 9.6, DEV_INSPECTOR_W - 52.0);
+                fb.draw_text(&msg, panel_x + 26.0, ly + 15.0, 9.6, ink);
+                if i + 1 < logs.len() {
+                    fb.fill_rect(panel_x + 24.0, ly + 24.0, panel_x + DEV_INSPECTOR_W - 24.0, ly + 25.0, 0xFFEB_F1ED);
+                }
+                ly += row_h;
+            }
+        }
+        InspectorTab::Controls => {
+            let cy = 104.0;
+            fb.fill_round_rect(panel_x + 16.0, cy, DEV_INSPECTOR_W - 32.0, 178.0, 12.0, 0xFFFF_FFFF);
+            fb.stroke_round_rect(panel_x + 16.0, cy, DEV_INSPECTOR_W - 32.0, 178.0, 12.0, 0.9, border);
+            for (i, (k, v)) in [
+                ("Baterai", "84% · Normal"),
+                ("Jaringan", "Wi-Fi 6 · Terhubung"),
+                ("Lokasi GPS", "Jakarta (-6.21, 106.85)"),
+                ("Skala Animasi", "1.0x (Material 3)"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ry = cy + 26.0 + i as f32 * 40.0;
+                fb.draw_text(k, panel_x + 28.0, ry, 10.5, muted);
+                fb.draw_text(v, panel_x + 28.0, ry + 15.0, 11.2, ink);
+            }
+        }
+        InspectorTab::Info => {
+            let cy = 104.0;
+            fb.fill_round_rect(panel_x + 16.0, cy, DEV_INSPECTOR_W - 32.0, 210.0, 12.0, 0xFFFF_FFFF);
+            fb.stroke_round_rect(panel_x + 16.0, cy, DEV_INSPECTOR_W - 32.0, 210.0, 12.0, 0.9, border);
+            let api_s = format!("API {api_level}");
+            for (i, (k, v)) in [
+                ("Perangkat", device_name),
+                ("Sistem", &api_s),
+                ("Resolusi", resolution),
+                ("Serial ADB", "emulator-5554 · Terhubung"),
+                ("ABI", "x86_64 / ARM64"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ry = cy + 26.0 + i as f32 * 38.0;
+                fb.draw_text(k, panel_x + 28.0, ry, 10.2, muted);
+                fb.draw_text(v, panel_x + 28.0, ry + 14.0, 11.2, ink);
+            }
+        }
+    }
+
+    (close_r, tab_rects, clear_r)
 }
 
 /// Draw the single punch-hole camera from the layout. Call after the
@@ -915,10 +1754,34 @@ pub fn draw_status_bar(fb: &mut Framebuffer, width: f32, state: &StatusBarState<
             };
             let base_y = cy + 5.0;
             let total_w = bar_w * 4.0 + gap * 3.0;
+            let sig_x0 = bat_x - 8.0 - total_w;
             for i in 0..4 {
                 let bh = 4.0 + i as f32 * step;
-                let bx = bat_x - 8.0 - total_w + i as f32 * (bar_w + gap);
+                let bx = sig_x0 + i as f32 * (bar_w + gap);
                 fb.fill_round_rect(bx, base_y - bh, bar_w, bh, radius, fg);
+            }
+            // Crisp Wi-Fi fan arc left of cellular bars on Android 12+ eras.
+            if skin.api >= 31 {
+                let wx = sig_x0 - 11.0;
+                let wy = base_y - 1.5;
+                fb.fill_circle(wx, wy, 1.4, fg);
+                for (r, thick, half_deg) in [(4.2f32, 1.3f32, 46.0f32), (7.6, 1.3, 44.0)] {
+                    let segs = 10;
+                    for s in 0..segs {
+                        let a0 = (-90.0 - half_deg + (2.0 * half_deg) * s as f32 / segs as f32)
+                            .to_radians();
+                        let a1 = (-90.0 - half_deg + (2.0 * half_deg) * (s + 1) as f32 / segs as f32)
+                            .to_radians();
+                        fb.draw_line(
+                            wx + r * a0.cos(),
+                            wy + r * a0.sin(),
+                            wx + r * a1.cos(),
+                            wy + r * a1.sin(),
+                            thick,
+                            fg,
+                        );
+                    }
+                }
             }
         }
     }

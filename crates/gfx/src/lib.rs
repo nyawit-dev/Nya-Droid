@@ -11,6 +11,7 @@
 use std::sync::OnceLock;
 
 pub mod chrome;
+pub mod frames;
 pub mod gles;
 pub mod home;
 pub mod present;

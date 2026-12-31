@@ -332,6 +332,37 @@ pub fn draw_search_and_dock(
     query: &str,
     skin: &AndroidSkin,
 ) {
+    if skin.api == 33 {
+        // Clean pure-white search pill with magnifier + mic + lens icons
+        // and bare wallpaper dock matching Reference Image 2.
+        let s = layout.search;
+        let r = s.h * 0.5;
+        let ink = 0xFF14_231B;
+        let muted = 0xFF4B_5F53;
+        fb.fill_round_rect_alpha(s.x, s.y + 2.0, s.w, s.h, r, 0x2600_0000);
+        fb.fill_round_rect_alpha(s.x, s.y, s.w, s.h, r, 0xF5FF_FFFF);
+        let (mx, my) = (s.x + 20.0, s.center_y());
+        fb.stroke_circle(mx - 1.0, my - 1.0, 4.8, 1.5, ink);
+        fb.draw_line(mx + 2.6, my + 2.6, mx + 6.2, my + 6.2, 1.5, ink);
+        let text = if query.is_empty() {
+            "Cari di perangkat..."
+        } else {
+            query
+        };
+        let color = if query.is_empty() { muted } else { ink };
+        fb.draw_text(text, s.x + 36.0, s.center_y() + 4.2, 12.0, color);
+        // Mic icon (right)
+        let mic_x = s.x + s.w - 40.0;
+        let mic_y = s.center_y();
+        fb.stroke_round_rect(mic_x - 2.6, mic_y - 6.0, 5.2, 8.2, 2.5, 1.3, ink);
+        fb.draw_line(mic_x, mic_y + 4.2, mic_x, mic_y + 6.8, 1.3, ink);
+        fb.draw_line(mic_x - 2.8, mic_y + 6.8, mic_x + 2.8, mic_y + 6.8, 1.2, ink);
+        // Lens/camera icon (far right)
+        let cam_x = s.x + s.w - 19.0;
+        fb.stroke_round_rect(cam_x - 5.8, mic_y - 4.2, 11.6, 8.4, 2.0, 1.3, ink);
+        fb.stroke_circle(cam_x, mic_y, 2.0, 1.2, ink);
+        return;
+    }
     let fg = home_label_color(dark);
     let muted = if dark { 0xB3FF_FFFF } else { 0x990F_172A };
     // Tonal container derived from the era accent_soft, kept readable

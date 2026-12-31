@@ -2562,6 +2562,7 @@ impl<W: Write> DeviceSession<W> {
         };
         let w = self.width as f32;
         let h = self.height as f32;
+        let on_home_phone = self.is_launcher() && w < 600.0;
         let Some(fb) = self.vm.framebuffer_mut() else {
             return;
         };
@@ -2574,7 +2575,12 @@ impl<W: Write> DeviceSession<W> {
         let tw = fb.measure_text(&msg, 11.5);
         let pw = (tw + 28.0).min(w - 28.0);
         let px = (w - pw) * 0.5;
-        let py = (h - NAV_BAR_H - 44.0) + rise;
+        let base_y = if on_home_phone {
+            h - 166.0
+        } else {
+            h - NAV_BAR_H - 44.0
+        };
+        let py = base_y + rise;
         let bg_a = (0xEB as f32 * alpha) as u32;
         let stroke_a = (0x33 as f32 * alpha) as u32;
         let fg_a = (0xFF as f32 * alpha) as u32;
@@ -3270,11 +3276,15 @@ impl<W: Write> DeviceSession<W> {
         }
 
         // At-a-glance widget in the band the home layout reserves
-        // between the status bar and the grid. Android 12+ eras lead
-        // with a big clock over a small date line; Android 11 keeps
-        // the small date over weather/GPS.
+        // between the status bar and the grid. Android 13 sage theme
+        // uses Reference Image 2's clean date + weather block.
         let date_str = clock.short_date();
-        if skin.glance_big_clock {
+        if skin.api == 33 {
+            fb.draw_text(&date_str, 24.0, 62.0, 21.5, 0xFFFF_FFFF);
+            fb.fill_circle(30.0, 81.0, 4.6, 0xE6FF_FFFF);
+            let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
+            fb.draw_text(&wx, 42.0, 85.0, 12.5, 0xDCFF_FFFF);
+        } else if skin.glance_big_clock {
             let time_str = self
                 .sensors
                 .override_time
@@ -3292,7 +3302,7 @@ impl<W: Write> DeviceSession<W> {
             let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
             fb.draw_text(&wx, 38.0, 80.0, 13.0, fg_muted);
         }
-        if wf >= 380.0 {
+        if wf >= 380.0 && skin.api != 33 {
             let api_tag = format!("{} · API {}", self.device_name, self.api_level);
             let atw = fb.measure_text(&api_tag, 10.5);
             fb.fill_round_rect_alpha(wf - atw - 30.0, 44.0, atw + 18.0, 22.0, 11.0, glass_bg);
@@ -3370,18 +3380,22 @@ impl<W: Write> DeviceSession<W> {
                 let Some((sx, iy)) = layout.dock_slot_center(slot as u32) else {
                     continue;
                 };
-                draw_builtin_icon(
-                    fb,
-                    sx,
-                    iy,
-                    20.0,
-                    builtin.color,
-                    builtin.kind,
-                    builtin.label,
-                    &skin,
-                );
-                let lw = fb.measure_text(builtin.label, 9.5);
-                fb.draw_text(builtin.label, sx - lw * 0.5, layout.dock.y + 58.0, 9.5, fg);
+                if skin.api == 33 {
+                    draw_sage_dock_icon(fb, sx, iy + 6.0, 22.0, builtin.kind, builtin.label);
+                } else {
+                    draw_builtin_icon(
+                        fb,
+                        sx,
+                        iy,
+                        20.0,
+                        builtin.color,
+                        builtin.kind,
+                        builtin.label,
+                        &skin,
+                    );
+                    let lw = fb.measure_text(builtin.label, 9.5);
+                    fb.draw_text(builtin.label, sx - lw * 0.5, layout.dock.y + 58.0, 9.5, fg);
+                }
             }
         }
 

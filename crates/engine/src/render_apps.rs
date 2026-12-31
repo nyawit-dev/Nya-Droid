@@ -27,7 +27,18 @@ pub fn draw_builtin_icon(
     skin: &AndroidSkin,
 ) {
     draw_icon_shape(fb, cx, cy + 1.5, r, 0x3300_0000, skin);
-    if skin.themed_icons {
+    if skin.api == 33 {
+        // Sage/Forest/Mint/Cream palette matching Reference Image 2.
+        let (tile, glyph) = match kind {
+            0 | 11 => (0xFF0B_5D38, 0xFFFF_FFFF), // Settings, Phone: deep forest
+            4 | 7 | 9 => (0xFFBF_E0C8, 0xFF0B_5D38), // Calc, Gallery, Messages: soft mint
+            8 => (0xFFF5_CBCB, 0xFF5D_1B1B),      // Notes: soft blush
+            3 | 5 | 6 | 10 => (0xFFFF_FFFF, 0xFF14_231B), // Clock, Files, Camera, Browser: white
+            _ => (0xFF0B_5D38, 0xFFFF_FFFF),
+        };
+        draw_icon_shape(fb, cx, cy, r, tile, skin);
+        draw_app_glyph(fb, cx, cy, kind, label, glyph);
+    } else if skin.themed_icons {
         draw_icon_shape(fb, cx, cy, r, skin.accent_soft, skin);
         draw_app_glyph(fb, cx, cy, kind, label, skin.accent);
     } else {
@@ -35,6 +46,27 @@ pub fn draw_builtin_icon(
         let glyph = if kind == 8 { 0xFF0F_172A } else { 0xFFFF_FFFF };
         draw_app_glyph(fb, cx, cy, kind, label, glyph);
     }
+}
+
+/// Draw one circular dock icon matching Reference Image 2's 4 circular bottom buttons.
+pub fn draw_sage_dock_icon(
+    fb: &mut Framebuffer,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    kind: u8,
+    label: &str,
+) {
+    fb.fill_circle(cx, cy + 1.8, r, 0x3800_0000);
+    let (tile, glyph) = match kind {
+        11 => (0xFF0B_5D38, 0xFFFF_FFFF), // Phone: forest
+        9 => (0xFFBF_E0C8, 0xFF0B_5D38),  // Messages: mint
+        10 => (0xFFFF_FFFF, 0xFF0B_5D38), // Browser: white w/ forest globe
+        6 => (0xFFFF_FFFF, 0xFF14_231B),  // Camera: white w/ charcoal lens
+        _ => (0xFFFF_FFFF, 0xFF14_231B),
+    };
+    fb.fill_circle(cx, cy, r, tile);
+    draw_app_glyph(fb, cx, cy, kind, label, glyph);
 }
 
 pub const STATUS_BAR_H: f32 = gfx::chrome::STATUS_BAR_H;
@@ -285,7 +317,8 @@ pub fn draw_shade_overlay(
     fb.draw_text(&header, 26.0, 36.0 + y_off, 12.5, fg);
     let act_lbl = if full_qs { "Done" } else { "Expand" };
     let aw = fb.measure_text(act_lbl, 12.0);
-    fb.draw_text(act_lbl, w - aw - 26.0, 36.0 + y_off, 12.0, accent);
+    let act_fg = if dark { 0xFFBF_E0C8 } else { accent };
+    fb.draw_text(act_lbl, w - aw - 26.0, 36.0 + y_off, 12.0, act_fg);
 
     // Brightness slider; its corner follows the era's tile radius.
     let by = 52.0 + y_off;

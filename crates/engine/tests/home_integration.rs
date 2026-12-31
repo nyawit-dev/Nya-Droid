@@ -40,20 +40,21 @@ fn home_frame_draws_grid_search_and_dock() {
     let layout = HomeLayout::compute(412.0, 915.0);
     // First and later-row icon centers carry icon colors (not the
     // wallpaper): the grid holds the nine AOSP apps.
-    // Default session is API 33, whose skin uses themed tonal icons.
-    let expected = gfx::skin::AndroidSkin::for_api(33).accent_soft;
-    for index in [0, 5, 8] {
+    // Default session is API 33 (sage Material You palette):
+    // Clock (0) and Browser (5) are crisp white tiles; Settings (8)
+    // and Dock Phone (0) are deep forest green tiles.
+    let expected_colors = [(0, 0xFFFF_FFFF), (5, 0xFFFF_FFFF), (8, 0xFF0B_5D38)];
+    for (index, expected) in expected_colors {
         let (cx, cy) = cell(&layout, index);
-        // Sample inside the icon disc, clear of the glyph strokes.
         assert_eq!(
             fb.get_pixel((cx + layout.icon_radius - 3.0) as i32, cy as i32),
             expected,
             "icon {index} drawn at its cell"
         );
     }
-    // Dock slot 0 (Phone) is drawn inside the dock rect.
+    // Dock slot 0 (Phone) is drawn inside the dock rect (circular forest tile).
     let (dx, dy) = layout.dock_slot_center(0).expect("dock slot");
-    assert_eq!(fb.get_pixel((dx + 17.0) as i32, dy as i32), expected);
+    assert_eq!(fb.get_pixel((dx + 17.0) as i32, (dy + 6.0) as i32), 0xFF0B_5D38);
 }
 
 #[test]

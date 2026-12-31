@@ -156,8 +156,9 @@ fn handle_connection(mut stream: TcpStream, shared: Rc<Shared>) -> std::io::Resu
     let peer = String::from_utf8_lossy(&payload).into_owned();
     shared.log(format!("CNXN from host: {peer}"));
 
+    let (product_code, _) = device_identity(&shared.config.device_name);
     let banner = format!(
-        "device::ro.product.name=NyawitDroid;ro.product.model={};ro.product.device=nyawit;ro.build.version.sdk={};features=cmd",
+        "device::ro.product.name={product_code};ro.product.model={};ro.product.device={product_code};ro.build.version.sdk={};features=cmd",
         shared.config.device_name, shared.config.api_level
     );
     let mut banner_bytes = banner.into_bytes();
@@ -327,9 +328,11 @@ fn match_shell(cmd: &str, shared: &Rc<Shared>) -> String {
             format!("cmd: unsupported: {cmd}\n")
         }
         "am" => cmd_am(&parts, cmd, shared),
+        "wm" => cmd_wm(&parts, shared),
         "dumpsys" => cmd_dumpsys(&parts, shared),
         "input" => cmd_input(&parts, cmd, shared),
         "settings" => cmd_settings(&parts, shared),
+        "logcat" => cmd_logcat(shared),
         "ls" => {
             let path = parts.get(1).copied().unwrap_or("/");
             format!("ls: {path}: (virtual)\n")
@@ -339,21 +342,54 @@ fn match_shell(cmd: &str, shared: &Rc<Shared>) -> String {
     }
 }
 
+fn device_identity(device_name: &str) -> (&'static str, &'static str) {
+    let lower = device_name.to_ascii_lowercase();
+    if lower.contains("galaxy s24") {
+        ("e1q", "samsung")
+    } else if lower.contains("pixel 9 pro") {
+        ("caiman", "Google")
+    } else if lower.contains("pixel 9") {
+        ("tokay", "Google")
+    } else if lower.contains("pixel tablet") {
+        ("tangorpro", "Google")
+    } else if lower.contains("pixel 7") {
+        ("panther", "Google")
+    } else if lower.contains("galaxy") {
+        ("samsung_emu", "samsung")
+    } else {
+        ("nyawit", "Google")
+    }
+}
+
+fn cmd_logcat(shared: &Rc<Shared>) -> String {
+    let cfg = &shared.config;
+    format!(
+        "--------- beginning of main\n\
+         12-31 12:00:00.100 I/ActivityTaskManager(  100): Device ready: {} (API {}, {}x{})\n\
+         12-31 12:00:00.142 D/SurfaceFlinger(  100): Active mode {}x{} @ 60Hz\n\
+         12-31 12:00:00.200 I/NyawitADB(  100): Connected via virtual ADB bridge\n",
+        cfg.device_name, cfg.api_level, cfg.width, cfg.height, cfg.width, cfg.height
+    )
+}
+
+fn cmd_wm(parts: &[&str], shared: &Rc<Shared>) -> String {
+    let cfg = &shared.config;
+    match parts.get(1).copied().unwrap_or("") {
+        "size" => format!("Physical size: {}x{}\n", cfg.width, cfg.height),
+        "density" => {
+            let dpi = if cfg.width >= 600 { 240 } else { 420 };
+            format!("Physical density: {dpi}\n")
+        }
+        _ => "wm: expected 'size' or 'density'\n".to_string(),
+    }
+}
+
 fn cmd_getprop(parts: &[&str], shared: &Rc<Shared>) -> String {
     let cfg = &shared.config;
-    // Identity derived from the booted device definition, like a
-    // real emulator's props. In particular the ABI props must be
-    // non-empty and match the host architecture our native loader
-    // can execute — Android Studio refuses to deploy split APKs
-    // ("none of the split apks are compatible with ABIs \"\"") when
-    // `ro.product.cpu.abi*` come back empty.
-    let manufacturer = if cfg.device_name.starts_with("Galaxy") {
-        "samsung"
-    } else if cfg.device_name == "NyawitDroid" {
-        "NyawitDroid"
-    } else {
-        "Google"
-    };
+    // Identity derived from the booted device definition, matching real
+    // codenames & manufacturers so Android Studio reports clean device info
+    // and split-APK ABI checks pass.
+    let (codename, manufacturer) = device_identity(&cfg.device_name);
     let release = match cfg.api_level {
         30 => "11",
         31 => "12",
@@ -381,17 +417,23 @@ fn cmd_getprop(parts: &[&str], shared: &Rc<Shared>) -> String {
         other => ("", other),
     };
     let fingerprint = format!(
-        "{}/nyawit/nyawit:{release}/{build_id}/eng.nyawit:userdebug/release-keys",
+        "{}/{codename}/{codename}:{release}/{build_id}/eng.nyawit:userdebug/release-keys",
         manufacturer.to_lowercase()
     );
+    let lcd_density = if cfg.width >= 600 { "240" } else { "420" };
     let get = |k: &str| -> String {
         match k {
-            "ro.product.name" => "NyawitDroid".to_string(),
+            "ro.product.name" => codename.to_string(),
             "ro.product.model" => cfg.device_name.clone(),
-            "ro.product.device" => "nyawit".to_string(),
-            "ro.product.board" => "nyawit".to_string(),
+            "ro.product.device" => codename.to_string(),
+            "ro.product.board" => codename.to_string(),
             "ro.product.brand" => manufacturer.to_string(),
             "ro.product.manufacturer" => manufacturer.to_string(),
+            "ro.product.locale" => "en-US".to_string(),
+            "persist.sys.timezone" => "UTC".to_string(),
+            "ro.sf.lcd_density" => lcd_density.to_string(),
+            "ro.build.version.security_patch" => "2024-10-05".to_string(),
+            "ro.adb.secure" => "0".to_string(),
             "ro.build.version.sdk" | "ro.build.version.sdk_full" => cfg.api_level.to_string(),
             "ro.build.version.release" => release.to_string(),
             "ro.build.version.codename" => "REL".to_string(),
@@ -455,6 +497,10 @@ fn cmd_getprop(parts: &[&str], shared: &Rc<Shared>) -> String {
             "ro.debuggable",
             "ro.serialno",
             "ro.boot.serialno",
+            "ro.sf.lcd_density",
+            "ro.build.version.security_patch",
+            "ro.product.locale",
+            "ro.adb.secure",
         ];
         let mut out = String::new();
         for k in keys {

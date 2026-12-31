@@ -7,8 +7,10 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+mod avd_backend;
 mod clipboard;
 mod desktop;
+mod gallery;
 mod manager;
 mod drop_import;
 mod snapshot;
@@ -117,6 +119,7 @@ fn run(args: &[String]) -> CmdResult<()> {
             "boot" | "sim" => cmd_boot(rest),
             "device" => cmd_device(rest),
             "image" => cmd_image(rest),
+            "avd" => cmd_avd(rest),
             "adb" => cmd_adb(rest),
             "openurl" => cmd_openurl(rest),
             "push" => cmd_push(rest),
@@ -134,6 +137,291 @@ fn run(args: &[String]) -> CmdResult<()> {
             _ => Err(MainError::Usage),
         },
     }
+}
+
+/// Center `window` neatly on the primary monitor (fixes multi-monitor spawning on secondary screens).
+pub fn center_window_on_primary(window: &winit::window::Window) {
+    let Some(monitor) = window
+        .primary_monitor()
+        .or_else(|| window.current_monitor())
+    else {
+        return;
+    };
+    let mpos = monitor.position();
+    let msize = monitor.size();
+    let wsize = window.outer_size();
+    let x = mpos.x + (msize.width as i32 - wsize.width as i32) / 2;
+    let y = mpos.y + (msize.height as i32 - wsize.height as i32) / 2;
+    window.set_outer_position(winit::dpi::PhysicalPosition::new(x.max(mpos.x), y.max(mpos.y)));
+}
+
+fn cmd_avd(args: &[String]) -> CmdResult<()> {
+    let sdk = avd_backend::find_android_sdk().ok_or_else(|| {
+        MainError::Failure(
+            "Android SDK tidak ditemukan. Set ANDROID_SDK_ROOT atau install Android Studio.".into(),
+        )
+    })?;
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    if sub == "list" {
+        println!("SDK: {}", sdk.display());
+        println!("Accel: {}", avd_backend::accel_status(&sdk));
+        println!("System images:");
+        for img in avd_backend::list_system_images(&sdk) {
+            println!("  {} / {} / {}", img.api_dir, img.tag, img.abi);
+        }
+        println!("AVDs:");
+        for avd in avd_backend::list_avds(&sdk) {
+            println!(
+                "  {} (API {}, {}x{}, {} MB, {}{})",
+                avd.name,
+                avd.api_level,
+                avd.width,
+                avd.height,
+                avd.ram_mb,
+                avd.abi,
+                if avd.has_play_store { ", Google Play" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+    let avds = avd_backend::list_avds(&sdk);
+    let avd = avds
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case(sub))
+        .ok_or_else(|| MainError::Failure(format!("AVD '{sub}' tidak ditemukan")))?;
+    run_avd_window(&sdk, &avd).map_err(MainError::Failure)
+}
+
+fn run_avd_window(sdk: &std::path::Path, avd: &avd_backend::AvdInfo) -> Result<(), String> {
+    use winit::event::{ElementState, Event, MouseButton, WindowEvent};
+    use winit::event_loop::{ControlFlow, EventLoop};
+    use winit::keyboard::{KeyCode, PhysicalKey};
+
+    let session = avd_backend::AvdSession::start(sdk, avd, 5556)?;
+    let frame_spec = gfx::frames::frame_by_name(&avd.name)
+        .unwrap_or(&gfx::frames::HARDWARE_FRAMES[0]);
+    let mut show_inspector = true;
+    let mut inspector_tab = gfx::chrome::InspectorTab::Logcat;
+    let mut log_filter = gfx::chrome::LogLevelFilter::All;
+    let mut win_w = 960u32 + if show_inspector { gfx::chrome::DEV_INSPECTOR_W as u32 } else { 0 };
+    let mut win_h = 740u32;
+    let mut dpr = 1.0f32;
+    let mut presenter: Option<ActivePresenter> = None;
+    let mut window: Option<std::sync::Arc<winit::window::Window>> = None;
+    let mut cursor: Option<(f64, f64)> = None;
+    let mut drag_start: Option<(i32, i32)> = None;
+    let mut insp_hits: Option<(gfx::chrome::ChromeRect, [gfx::chrome::ChromeRect; 3], gfx::chrome::ChromeRect)> = None;
+    let mut dock_hits: [gfx::chrome::ChromeRect; 6] = [gfx::chrome::ChromeRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; 6];
+    let mut last_screen = gfx::chrome::ChromeRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+
+    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    event_loop
+        .run(move |event, elwt| match event {
+            Event::Resumed => {
+                if window.is_none() {
+                    let attrs = winit::window::WindowBuilder::new()
+                        .with_title(format!("NyawitDroid AVD — {} (API {} · WHPX)", avd.name, avd.api_level))
+                        .with_inner_size(winit::dpi::LogicalSize::new(win_w, win_h));
+                    if let Ok(w) = attrs.build(elwt) {
+                        let w = std::sync::Arc::new(w);
+                        dpr = w.scale_factor().max(1.0) as f32;
+                        let phys = w.inner_size();
+                        presenter = ActivePresenter::new(w.clone(), phys.width, phys.height, false).ok();
+                        center_window_on_primary(&w);
+                        window = Some(w);
+                    }
+                }
+            }
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => elwt.exit(),
+                WindowEvent::DroppedFile(path) => {
+                    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
+                        session.install_apk(path);
+                    }
+                }
+                WindowEvent::Resized(sz) => {
+                    win_w = (sz.width as f32 / dpr.max(1.0)).round().max(640.0) as u32;
+                    win_h = (sz.height as f32 / dpr.max(1.0)).round().max(480.0) as u32;
+                    if let Some(p) = &mut presenter {
+                        p.resize(sz.width, sz.height);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => cursor = Some((position.x, position.y)),
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                    if let (Some((cx, cy)), Some(w)) = (cursor, &window) {
+                        let inner = w.inner_size();
+                        let lx = (cx * win_w as f64 / inner.width.max(1) as f64) as f32;
+                        let ly = (cy * win_h as f64 / inner.height.max(1) as f64) as f32;
+                        if let Some((close_r, tabs, clear_r)) = insp_hits {
+                            if close_r.contains(lx, ly) {
+                                show_inspector = false;
+                                return;
+                            }
+                            if inspector_tab == gfx::chrome::InspectorTab::Logcat
+                                && gfx::chrome::inspector_filter_rect(win_w as f32 - gfx::chrome::DEV_INSPECTOR_W).contains(lx, ly)
+                            {
+                                log_filter = log_filter.next();
+                                return;
+                            }
+                            if clear_r.contains(lx, ly) && inspector_tab == gfx::chrome::InspectorTab::Logcat {
+                                if let Ok(mut b) = session.logs.lock() { b.clear(); }
+                                return;
+                            }
+                            for (i, r) in tabs.iter().enumerate() {
+                                if r.contains(lx, ly) {
+                                    inspector_tab = match i {
+                                        0 => gfx::chrome::InspectorTab::Logcat,
+                                        1 => gfx::chrome::InspectorTab::Controls,
+                                        _ => gfx::chrome::InspectorTab::Info,
+                                    };
+                                    return;
+                                }
+                            }
+                        }
+                        for (i, r) in dock_hits.iter().enumerate() {
+                            if r.contains(lx, ly) {
+                                match i {
+                                    0 => session.keyevent(4),   // BACK
+                                    1 => session.keyevent(3),   // HOME
+                                    2 => session.keyevent(187), // RECENTS
+                                    3 => session.keyevent(120), // SYSRQ
+                                    4 => session.keyevent(26),  // POWER
+                                    _ => show_inspector = !show_inspector,
+                                }
+                                return;
+                            }
+                        }
+                        if lx >= last_screen.x && lx < last_screen.x + last_screen.w
+                            && ly >= last_screen.y && ly < last_screen.y + last_screen.h
+                        {
+                            let gx = ((lx - last_screen.x) * avd.width as f32 / last_screen.w.max(1.0)) as i32;
+                            let gy = ((ly - last_screen.y) * avd.height as f32 / last_screen.h.max(1.0)) as i32;
+                            drag_start = Some((gx, gy));
+                        }
+                    }
+                }
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                    if let (Some((x0, y0)), Some((cx, cy)), Some(w)) = (drag_start.take(), cursor, &window) {
+                        let inner = w.inner_size();
+                        let lx = (cx * win_w as f64 / inner.width.max(1) as f64) as f32;
+                        let ly = (cy * win_h as f64 / inner.height.max(1) as f64) as f32;
+                        let x1 = ((lx - last_screen.x) * avd.width as f32 / last_screen.w.max(1.0)) as i32;
+                        let y1 = ((ly - last_screen.y) * avd.height as f32 / last_screen.h.max(1.0)) as i32;
+                        if (x1 - x0).abs() > 16 || (y1 - y0).abs() > 16 {
+                            session.swipe(x0, y0, x1, y1);
+                        } else {
+                            session.tap(x0, y0);
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput { event: ke, .. } => {
+                    if ke.state == ElementState::Pressed {
+                        match ke.physical_key {
+                            PhysicalKey::Code(KeyCode::Escape) => session.keyevent(4),
+                            PhysicalKey::Code(KeyCode::KeyH) => session.keyevent(3),
+                            PhysicalKey::Code(KeyCode::Enter) => session.keyevent(66),
+                            PhysicalKey::Code(KeyCode::Backspace) => session.keyevent(67),
+                            _ => {
+                                if let Some(txt) = ke.text.as_deref() {
+                                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                                    if !clean.is_empty() {
+                                        session.send_text(&clean);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    let mut fb = gfx::Framebuffer::new(win_w, win_h, 0xFFFF_FFFF);
+                    let insp_w = if show_inspector { gfx::chrome::DEV_INSPECTOR_W } else { 0.0 };
+                    let sb_w = gfx::chrome::SIM_SIDEBAR_W;
+                    let canvas_w = (win_w as f32 - sb_w - insp_w).max(280.0);
+                    let st = session.status.lock().map(|s| s.clone()).unwrap_or_default();
+                    let sb_items = [gfx::chrome::SidebarDevice {
+                        name: &avd.name,
+                        subtitle: if st.contains("Aktif") { "AVD · WHPX Aktif" } else { "AVD · Booting" },
+                        version: &format!("{}.0", avd.api_level.saturating_sub(21)),
+                        form_kind: 0,
+                        selected: true,
+                        active: true,
+                    }];
+                    gfx::chrome::draw_sage_sidebar(&mut fb, sb_w, win_h as f32, "", &sb_items);
+                    fb.draw_text(&avd.name, sb_w + 22.0, 26.0, 14.5, 0xFF14_231B);
+                    fb.draw_text(
+                        &format!("Android {} · API {} · WHPX · {}", avd.api_level.saturating_sub(21), avd.api_level, st),
+                        sb_w + 22.0,
+                        41.0,
+                        10.2,
+                        0xFF5A_6E61,
+                    );
+                    let cf = gfx::frames::layout_frame(
+                        frame_spec,
+                        sb_w + 30.0,
+                        60.0,
+                        canvas_w - 60.0,
+                        win_h as f32 - 134.0,
+                    );
+                    last_screen = gfx::chrome::ChromeRect {
+                        x: cf.screen.x,
+                        y: cf.screen.y,
+                        w: cf.screen.w,
+                        h: cf.screen.h,
+                    };
+                    let guest_opt = session.frame.lock().ok().and_then(|g| g.clone());
+                    gfx::frames::draw_hardware_frame(&mut fb, frame_spec, &cf, guest_opt.as_ref());
+                    dock_hits = gfx::chrome::draw_bottom_emulator_dock(
+                        &mut fb,
+                        sb_w + canvas_w * 0.5,
+                        (cf.bezel.y + cf.bezel.h + 16.0).min(win_h as f32 - 48.0),
+                    );
+                    insp_hits = if show_inspector {
+                        let raw_logs: Vec<avd_backend::LiveLog> = session
+                            .logs
+                            .lock()
+                            .map(|b| b.iter().rev().take(12).cloned().collect())
+                            .unwrap_or_default();
+                        let view_logs: Vec<gfx::chrome::InspectorLog<'_>> = raw_logs
+                            .iter()
+                            .map(|l| gfx::chrome::InspectorLog {
+                                level: l.level,
+                                tag: &l.tag,
+                                time: &l.time,
+                                message: &l.message,
+                            })
+                            .collect();
+                        let hi = gfx::chrome::draw_dev_inspector_ex(
+                            &mut fb,
+                            win_w as f32 - insp_w,
+                            win_h as f32,
+                            inspector_tab,
+                            log_filter,
+                            &view_logs,
+                            &avd.name,
+                            avd.api_level,
+                            &format!("{}×{}", avd.width, avd.height),
+                        );
+                        Some((hi.close, hi.tabs, hi.clear_logs))
+                    } else {
+                        None
+                    };
+                    if let Some(p) = &mut presenter {
+                        let _ = p.present(&fb);
+                    }
+                }
+                _ => {}
+            },
+            Event::AboutToWait => {
+                if let Some(w) = &window {
+                    w.request_redraw();
+                }
+                elwt.set_control_flow(ControlFlow::WaitUntil(
+                    std::time::Instant::now() + std::time::Duration::from_millis(200),
+                ));
+            }
+            _ => {}
+        })
+        .map_err(|e| e.to_string())
 }
 
 fn cmd_run(args: &[String]) -> CmdResult<()> {
@@ -593,7 +881,7 @@ fn compute_layout_fit(
         show_bezel,
     );
     if let Some(preset) = preset {
-        apply_device_preset(&mut chrome, preset);
+        apply_device_preset(&mut chrome, preset, dev_w);
     }
     SimulatorLayout {
         chrome,
@@ -607,7 +895,11 @@ fn compute_layout_fit(
 /// around the (unchanged) guest screen, the screen corner radius is
 /// scaled, and the punch-hole moves left or disappears per preset.
 /// Landscape and bezel-off layouts keep no host cutout.
-fn apply_device_preset(chrome: &mut gfx::chrome::ChromeLayout, preset: &device::DevicePreset) {
+fn apply_device_preset(
+    chrome: &mut gfx::chrome::ChromeLayout,
+    preset: &device::DevicePreset,
+    dev_w: u32,
+) {
     if chrome.bezel_thickness <= 0.0 {
         return;
     }
@@ -623,18 +915,13 @@ fn apply_device_preset(chrome: &mut gfx::chrome::ChromeLayout, preset: &device::
     chrome.bezel_radius = chrome.screen_radius + thickness;
 
     let portrait = chrome.screen.h > chrome.screen.w;
+    let cam_cy = gfx::chrome::punch_hole_center_y(chrome.screen.y, chrome.screen.w, dev_w as f32);
+    let cam_r = gfx::chrome::punch_hole_radius(chrome.screen.w);
     chrome.punch_hole = match preset.camera {
         device::CameraCutout::None => None,
-        device::CameraCutout::Center if portrait => chrome.punch_hole.or(Some((
-            chrome.screen.center_x(),
-            chrome.screen.y + 14.0,
-            5.0,
-        ))),
+        device::CameraCutout::Center if portrait => Some((chrome.screen.center_x(), cam_cy, cam_r)),
         device::CameraCutout::Left if portrait => {
-            let (_, cy, r) = chrome
-                .punch_hole
-                .unwrap_or((0.0, chrome.screen.y + 14.0, 5.0));
-            Some((chrome.screen.x + chrome.screen.w * 0.09, cy, r))
+            Some((chrome.screen.x + chrome.screen.w * 0.09, cam_cy, cam_r))
         }
         _ => None,
     };
@@ -648,6 +935,301 @@ fn default_window_for_device(dev_w: u32, dev_h: u32, zoom: f32, show_bezel: bool
         show_bezel,
     );
     (w.ceil() as u32, h.ceil() as u32)
+}
+
+fn exact_window_for_device(
+    dev_w: u32,
+    dev_h: u32,
+    show_sidebar: bool,
+) -> (u32, u32) {
+    let sb = if show_sidebar { gfx::chrome::SIM_SIDEBAR_W } else { 0.0 };
+    if dev_w > dev_h {
+        ((sb + 780.0).ceil() as u32, 620)
+    } else {
+        ((sb + 760.0).ceil() as u32, 740)
+    }
+}
+
+/// Interactive hit regions of the Reference Image 2 simulator shell.
+#[derive(Debug, Clone)]
+struct SimShellHit {
+    sidebar_add: gfx::chrome::ChromeRect,
+    sidebar_toggle: gfx::chrome::ChromeRect,
+    sidebar_rows: Vec<(usize, gfx::chrome::ChromeRect)>,
+    title_zone: gfx::chrome::ChromeRect,
+    header_buttons: [(gfx::chrome::SimHeaderAction, gfx::chrome::ChromeRect); 11],
+    dock_buttons: [gfx::chrome::ChromeRect; 6],
+}
+
+fn sim_device_form_kind(name: &str, w: u32) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("watch") || lower.contains("wear") {
+        3
+    } else if lower.contains("fold") {
+        2
+    } else if w >= 600 || lower.contains("tablet") {
+        1
+    } else {
+        0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_exact_sim_frame(
+    out_slot: &mut Option<gfx::Framebuffer>,
+    screen: &gfx::Framebuffer,
+    layout: &SimulatorLayout,
+    device_name: &str,
+    api_level: u32,
+    show_sidebar: bool,
+    show_bezel: bool,
+    picker_open: bool,
+    tools_open: bool,
+    hover_header: Option<gfx::chrome::SimHeaderAction>,
+    drop_active: bool,
+    anim_scale: f32,
+    guest_light: bool,
+) -> SimShellHit {
+    let scale = screen.scale;
+    let pw = (layout.chrome.win_w * scale).round().max(1.0) as u32;
+    let ph = (layout.chrome.win_h * scale).round().max(1.0) as u32;
+    let out = match out_slot {
+        Some(fb) if fb.width == pw && fb.height == ph && (fb.scale - scale).abs() < 0.001 => fb,
+        slot => slot.insert(gfx::Framebuffer::new_hidpi(
+            layout.win_w(),
+            layout.win_h(),
+            scale,
+            0xFFFF_FFFF,
+        )),
+    };
+    out.clear(0xFFFF_FFFF);
+
+    let sb_w = if show_sidebar { gfx::chrome::SIM_SIDEBAR_W } else { 0.0 };
+    let (sidebar_add, sidebar_toggle, sidebar_rows) = if show_sidebar {
+        let ver_s = match api_level {
+            30 => "11.0",
+            31 => "12.0",
+            32 => "12L",
+            33 => "13.0",
+            34 => "14.0",
+            35 => "15.0",
+            _ => "16.0",
+        };
+        let sb_items: Vec<gfx::chrome::SidebarDevice<'_>> = DEVICE_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let sel = p.name == device_name || (i == 0 && !DEVICE_PRESETS.iter().any(|x| x.name == device_name));
+                gfx::chrome::SidebarDevice {
+                    name: p.name,
+                    subtitle: if sel { "Emulator · Aktif" } else { "Emulator" },
+                    version: if sel { ver_s } else if p.width >= 600 { "15.0" } else { "14.0" },
+                    form_kind: sim_device_form_kind(p.name, p.width),
+                    selected: sel,
+                    active: sel,
+                }
+            })
+            .collect();
+        let (add_r, tog_r, _) =
+            gfx::chrome::draw_sage_sidebar(out, sb_w, layout.chrome.win_h, "", &sb_items);
+        let rows = (0..DEVICE_PRESETS.len())
+            .map(|i| {
+                (
+                    i,
+                    gfx::chrome::ChromeRect {
+                        x: 8.0,
+                        y: 116.0 + i as f32 * 44.0,
+                        w: sb_w - 16.0,
+                        h: 40.0,
+                    },
+                )
+            })
+            .collect();
+        (add_r, tog_r, rows)
+    } else {
+        // Minimal floating sidebar toggle when collapsed.
+        let tog = gfx::chrome::ChromeRect {
+            x: 12.0,
+            y: 14.0,
+            w: 30.0,
+            h: 30.0,
+        };
+        gfx::chrome::draw_floating_capsule(out, tog);
+        out.stroke_round_rect(tog.x + 8.5, tog.y + 9.0, 13.0, 12.0, 2.5, 1.3, 0xFF14_231B);
+        out.draw_line(tog.x + 13.0, tog.y + 9.0, tog.x + 13.0, tog.y + 21.0, 1.1, 0xFF14_231B);
+        (
+            gfx::chrome::ChromeRect { x: -10.0, y: -10.0, w: 0.0, h: 0.0 },
+            tog,
+            Vec::new(),
+        )
+    };
+
+    // Main pure-white header: bold device name + Android X · API Y subtitle.
+    let title_x = if show_sidebar { sb_w + 22.0 } else { 52.0 };
+    let rel = match api_level {
+        36 => "Android 16",
+        _ => SDK_PRESETS
+            .iter()
+            .find(|(a, _)| *a == api_level)
+            .map(|(_, r)| *r)
+            .unwrap_or("Android 13"),
+    };
+    out.draw_text(device_name, title_x, 26.0, 14.5, 0xFF14_231B);
+    out.draw_text(
+        &format!("{rel} · API {api_level}"),
+        title_x,
+        41.0,
+        10.5,
+        0xFF5A_6E61,
+    );
+    let title_zone = gfx::chrome::ChromeRect {
+        x: title_x - 6.0,
+        y: 6.0,
+        w: 190.0,
+        h: 44.0,
+    };
+
+    // 4 floating white capsule pill groups right-aligned in header.
+    let canvas_w = (layout.chrome.win_w - sb_w).max(200.0);
+    let header_buttons = gfx::chrome::draw_sim_header_capsules(
+        out,
+        sb_w,
+        canvas_w,
+        show_bezel,
+        guest_light,
+        tools_open,
+        hover_header,
+    );
+
+    // Centered hardware frame wrapping the real guest screen (supports all 11 frames!).
+    let scaled = scaled_chrome_layout(&layout.chrome, anim_scale);
+    let special_frame = gfx::frames::frame_by_name(device_name)
+        .filter(|s| s.id != "pixel-9-pro");
+    if show_bezel {
+        if let Some(spec) = special_frame {
+            let cf = gfx::frames::layout_frame(
+                spec,
+                sb_w + 32.0,
+                gfx::chrome::SIM_HEADER_H + 14.0,
+                canvas_w - 64.0,
+                layout.chrome.win_h - gfx::chrome::SIM_HEADER_H - gfx::chrome::SIM_DOCK_AREA_H - 22.0,
+            );
+            gfx::frames::draw_hardware_frame(out, spec, &cf, Some(screen));
+        } else {
+            gfx::chrome::draw_bezel(out, &scaled, gfx::chrome::ChromeTheme::Light);
+            out.blit_rounded_scaled(
+                screen,
+                scaled.screen.x,
+                scaled.screen.y,
+                scaled.screen.w,
+                scaled.screen.h,
+                scaled.screen_radius,
+            );
+            if layout.host_draws_cutout() {
+                gfx::chrome::draw_punch_hole(out, &scaled);
+            }
+        }
+    } else {
+        out.blit_rounded_scaled(
+            screen,
+            scaled.screen.x,
+            scaled.screen.y,
+            scaled.screen.w,
+            scaled.screen.h,
+            scaled.screen_radius,
+        );
+    }
+
+    // Bottom floating capsule dock centered beneath the bezel.
+    let dock_cx = sb_w + canvas_w * 0.5;
+    let dock_y = (scaled.bezel.y + scaled.bezel.h + 18.0)
+        .min(layout.chrome.win_h - 48.0)
+        .max(scaled.bezel.y + scaled.bezel.h + 8.0);
+    let dock_buttons = gfx::chrome::draw_bottom_emulator_dock(out, dock_cx, dock_y);
+
+    // Optional picker / features dropdown menus (light theme).
+    let theme = gfx::chrome::ChromeTheme::Light;
+    let palette = theme.palette();
+    if picker_open {
+        let px = title_x;
+        let py = gfx::chrome::SIM_HEADER_H - 4.0;
+        let total_h = 26.0
+            + DEVICE_PRESETS.len() as f32 * PICKER_ROW_H
+            + 26.0
+            + SDK_PRESETS.len() as f32 * PICKER_ROW_H
+            + 12.0;
+        gfx::chrome::draw_menu_panel(
+            out,
+            theme,
+            gfx::chrome::ChromeRect { x: px, y: py, w: PICKER_W, h: total_h },
+        );
+        out.draw_text("DEVICE", px + 14.0, py + 18.0, 9.5, palette.text_secondary);
+        let mut y = py + 26.0;
+        for preset in DEVICE_PRESETS {
+            let dim = format!("{}×{} {}dpi", preset.width, preset.height, preset.dpi);
+            gfx::chrome::draw_menu_row(
+                out,
+                theme,
+                gfx::chrome::ChromeRect { x: px, y, w: PICKER_W, h: PICKER_ROW_H },
+                preset.name,
+                &dim,
+                preset.name == device_name,
+            );
+            y += PICKER_ROW_H;
+        }
+        out.draw_text("ANDROID SDK", px + 14.0, y + 18.0, 9.5, palette.text_secondary);
+        y += 26.0;
+        for (api, rel_s) in SDK_PRESETS {
+            gfx::chrome::draw_menu_row(
+                out,
+                theme,
+                gfx::chrome::ChromeRect { x: px, y, w: PICKER_W, h: PICKER_ROW_H },
+                &format!("API {api}"),
+                rel_s,
+                api == api_level,
+            );
+            y += PICKER_ROW_H;
+        }
+    }
+    if tools_open {
+        let total_h = 26.0 + TOOLS_ITEMS.len() as f32 * TOOLS_ROW_H + 8.0;
+        let tx = (layout.chrome.win_w - TOOLS_W - 18.0).max(sb_w + 8.0);
+        let ty = gfx::chrome::SIM_HEADER_H - 4.0;
+        gfx::chrome::draw_menu_panel(
+            out,
+            theme,
+            gfx::chrome::ChromeRect { x: tx, y: ty, w: TOOLS_W, h: total_h },
+        );
+        out.draw_text("FEATURES / I/O / DEBUG", tx + 14.0, ty + 18.0, 9.2, palette.text_secondary);
+        let mut y = ty + 26.0;
+        for label in TOOLS_ITEMS {
+            gfx::chrome::draw_menu_row(
+                out,
+                theme,
+                gfx::chrome::ChromeRect { x: tx, y, w: TOOLS_W, h: TOOLS_ROW_H },
+                label,
+                "",
+                false,
+            );
+            y += TOOLS_ROW_H;
+        }
+    }
+    if drop_active {
+        desktop::draw_drop_overlay(
+            out,
+            desktop::DesktopTheme::Light,
+            Some("APK installs · photo to Gallery · file to Downloads · link opens"),
+        );
+    }
+
+    SimShellHit {
+        sidebar_add,
+        sidebar_toggle,
+        sidebar_rows,
+        title_zone,
+        header_buttons,
+        dock_buttons,
+    }
 }
 
 fn chrome_theme(theme: desktop::DesktopTheme) -> gfx::chrome::ChromeTheme {
@@ -982,6 +1564,7 @@ struct BootWindowApp {
     press_at: Option<std::time::Instant>,
     modifiers: winit::keyboard::ModifiersState,
     show_bezel: bool,
+    show_sidebar: bool,
     picker_open: bool,
     tools_open: bool,
     dirty: bool,
@@ -998,27 +1581,110 @@ struct BootWindowApp {
     /// Hardware preset chosen in the picker (or matched from the
     /// boot device name); drives bezel/corner/camera proportions.
     active_preset: Option<&'static device::DevicePreset>,
+    sim_hits: Option<SimShellHit>,
+    hover_header: Option<gfx::chrome::SimHeaderAction>,
+    show_inspector: bool,
+    inspector_tab: gfx::chrome::InspectorTab,
+    log_filter: gfx::chrome::LogLevelFilter,
+    inspector_hits: Option<(gfx::chrome::ChromeRect, [gfx::chrome::ChromeRect; 3], gfx::chrome::ChromeRect)>,
+    inspector_ctrl_hits: Option<[gfx::chrome::ChromeRect; 7]>,
+    live_logs: Vec<avd_backend::LiveLog>,
 }
 
 impl BootWindowApp {
+    fn push_log(&mut self, level: char, tag: &str, message: impl Into<String>) {
+        if self.live_logs.len() >= 120 {
+            self.live_logs.remove(0);
+        }
+        self.live_logs.push(avd_backend::LiveLog {
+            level,
+            tag: tag.to_string(),
+            time: engine::timeutil::LocalClock::now().hh_mm(),
+            message: message.into(),
+        });
+    }
     fn layout(&self) -> SimulatorLayout {
-        compute_layout_fit(
-            self.win_logical_w,
-            self.win_logical_h,
-            self.session.width(),
-            self.session.height(),
-            self.show_bezel,
-            self.active_preset,
-        )
+        if self.desktop_theme == desktop::DesktopTheme::Light {
+            let sb = if self.show_sidebar {
+                gfx::chrome::SIM_SIDEBAR_W
+            } else {
+                0.0
+            };
+            let insp = if self.show_inspector {
+                gfx::chrome::DEV_INSPECTOR_W
+            } else {
+                0.0
+            };
+            let mut chrome = gfx::chrome::compute_sim_canvas_chrome(
+                (self.win_logical_w as f32 - insp).max(sb + 260.0),
+                self.win_logical_h as f32,
+                sb,
+                self.session.width() as f32,
+                self.session.height() as f32,
+                self.show_bezel,
+            );
+            chrome.win_w = self.win_logical_w as f32;
+            if self.show_bezel {
+                if let Some(spec) = gfx::frames::frame_by_name(self.session.device_name())
+                    .filter(|s| s.id != "pixel-9-pro")
+                {
+                    let canvas_w = (self.win_logical_w as f32 - sb - insp).max(200.0);
+                    let cf = gfx::frames::layout_frame(
+                        spec,
+                        sb + 32.0,
+                        gfx::chrome::SIM_HEADER_H + 14.0,
+                        canvas_w - 64.0,
+                        self.win_logical_h as f32 - gfx::chrome::SIM_HEADER_H - gfx::chrome::SIM_DOCK_AREA_H - 22.0,
+                    );
+                    chrome.bezel = gfx::chrome::ChromeRect { x: cf.bezel.x, y: cf.bezel.y, w: cf.bezel.w, h: cf.bezel.h };
+                    chrome.screen = gfx::chrome::ChromeRect { x: cf.screen.x, y: cf.screen.y, w: cf.screen.w, h: cf.screen.h };
+                    chrome.screen_radius = cf.inner_r;
+                    chrome.bezel_radius = cf.outer_r;
+                    chrome.bezel_thickness = cf.bezel_t;
+                    chrome.punch_hole = None;
+                }
+            }
+            if let Some(preset) = self.active_preset {
+                apply_device_preset(&mut chrome, preset, self.session.width());
+            }
+            SimulatorLayout {
+                chrome,
+                dev_w: self.session.width(),
+                preset: self.active_preset,
+            }
+        } else {
+            compute_layout_fit(
+                self.win_logical_w,
+                self.win_logical_h,
+                self.session.width(),
+                self.session.height(),
+                self.show_bezel,
+                self.active_preset,
+            )
+        }
     }
 
     fn sync_window_size(&mut self) {
-        let (nw, nh) = default_window_for_device(
-            self.session.width(),
-            self.session.height(),
-            self.zoom,
-            self.show_bezel,
-        );
+        let (nw, nh) = if self.desktop_theme == desktop::DesktopTheme::Light {
+            let (base_w, h) = exact_window_for_device(
+                self.session.width(),
+                self.session.height(),
+                self.show_sidebar,
+            );
+            let extra = if self.show_inspector {
+                gfx::chrome::DEV_INSPECTOR_W as u32
+            } else {
+                0
+            };
+            (base_w + extra, h)
+        } else {
+            default_window_for_device(
+                self.session.width(),
+                self.session.height(),
+                self.zoom,
+                self.show_bezel,
+            )
+        };
         self.win_logical_w = nw;
         self.win_logical_h = nh;
         if let Some(win) = &self.window {
@@ -1126,8 +1792,7 @@ fn run_window(
         None if session.width() >= 600 => 0.52,
         None => 0.72,
     };
-    let (init_w, init_h) =
-        default_window_for_device(session.width(), session.height(), init_zoom, true);
+    let (init_w, init_h) = exact_window_for_device(session.width(), session.height(), true);
     let mut state = BootWindowApp {
         session,
         instance_dir,
@@ -1142,6 +1807,7 @@ fn run_window(
         press_at: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
         show_bezel: true,
+        show_sidebar: true,
         picker_open: false,
         tools_open: false,
         dirty: true,
@@ -1150,12 +1816,23 @@ fn run_window(
         win_logical_h: init_h,
         shot_counter: 0,
         last_inbox_poll: std::time::Instant::now(),
-        desktop_theme: desktop::DesktopTheme::Dark,
+        desktop_theme: desktop::DesktopTheme::Light,
         zoom_preset: desktop::ZoomPreset::Fit,
         drop_overlay: desktop::DropOverlay::new(),
         reduce_motion: std::env::var_os("NYAWIT_REDUCE_MOTION").is_some(),
         rotation_anim: None,
         active_preset,
+        sim_hits: None,
+        hover_header: None,
+        show_inspector: false,
+        inspector_tab: gfx::chrome::InspectorTab::Logcat,
+        log_filter: gfx::chrome::LogLevelFilter::All,
+        inspector_hits: None,
+        inspector_ctrl_hits: None,
+        live_logs: vec![
+            avd_backend::LiveLog { level: 'I', tag: "ActivityTaskManager".into(), time: "init".into(), message: "NyawitDroid Simulator ready".into() },
+            avd_backend::LiveLog { level: 'I', tag: "ADB".into(), time: "init".into(), message: "emulator-5554 · Terhubung".into() },
+        ],
     };
 
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
@@ -1194,6 +1871,9 @@ fn run_window(
                             }
                         };
                         state.window = Some(window);
+                        if let Some(w) = &state.window {
+                            center_window_on_primary(w);
+                        }
                     }
                     Err(e) => {
                         eprintln!("failed to create window: {e}");
@@ -1423,6 +2103,182 @@ fn run_window(
                                 let (wx, wy) =
                                     window_point((cx, cy), inner.width, inner.height, &lay);
 
+                                if state.show_inspector && state.desktop_theme == desktop::DesktopTheme::Light {
+                                    let (fx, fy) = (wx as f32, wy as f32);
+                                    if state.inspector_tab == gfx::chrome::InspectorTab::Controls {
+                                        if let Some(ctrls) = state.inspector_ctrl_hits {
+                                            for (i, r) in ctrls.iter().enumerate() {
+                                                if r.contains(fx, fy) {
+                                                    match i {
+                                                        0 => {
+                                                            state.toggle_guest_theme();
+                                                            state.push_log('D', "Theme", "Toggled guest dark/light");
+                                                        }
+                                                        1 => {
+                                                            let next = state.session.sensors.battery_pct.saturating_sub(10);
+                                                            state.session.set_battery_pct(next);
+                                                            state.push_log('I', "Battery", format!("Level {next}%"));
+                                                        }
+                                                        2 => {
+                                                            let next = (state.session.sensors.battery_pct + 10).min(100);
+                                                            state.session.set_battery_pct(next);
+                                                            state.push_log('I', "Battery", format!("Level {next}%"));
+                                                        }
+                                                        3 => {
+                                                            state.session.cycle_network();
+                                                            state.push_log('I', "Network", "Cycled network mode");
+                                                        }
+                                                        4 => {
+                                                            state.session.cycle_gps_preset();
+                                                            state.push_log('I', "GPS", state.session.sensors.gps_label.clone());
+                                                        }
+                                                        5 => {
+                                                            let cur = state.session.sensors.animator_duration_scale;
+                                                            let next = if cur <= 0.01 { 1.0 } else if cur < 1.5 { 2.0 } else { 0.0 };
+                                                            state.session.sensors.animator_duration_scale = next;
+                                                            state.session.sensors.transition_anim_scale = next;
+                                                            state.session.sensors.window_anim_scale = next;
+                                                            state.push_log('I', "Anim", format!("Scale {next:.1}x"));
+                                                        }
+                                                        _ => {
+                                                            state.rotate();
+                                                            state.push_log('I', "Display", "Rotated screen");
+                                                        }
+                                                    }
+                                                    state.dirty = true;
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some((close_r, tabs, clear_r)) = state.inspector_hits {
+                                        let (fx, fy) = (wx as f32, wy as f32);
+                                        if close_r.contains(fx, fy) {
+                                            state.show_inspector = false;
+                                            state.sync_window_size();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        let panel_x = (lay.chrome.win_w - gfx::chrome::DEV_INSPECTOR_W).max(0.0);
+                                        if state.inspector_tab == gfx::chrome::InspectorTab::Logcat
+                                            && gfx::chrome::inspector_filter_rect(panel_x).contains(fx, fy)
+                                        {
+                                            state.log_filter = state.log_filter.next();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        if clear_r.contains(fx, fy) && state.inspector_tab == gfx::chrome::InspectorTab::Logcat {
+                                            state.live_logs.clear();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        for (i, r) in tabs.iter().enumerate() {
+                                            if r.contains(fx, fy) {
+                                                state.inspector_tab = match i {
+                                                    0 => gfx::chrome::InspectorTab::Logcat,
+                                                    1 => gfx::chrome::InspectorTab::Controls,
+                                                    _ => gfx::chrome::InspectorTab::Info,
+                                                };
+                                                state.dirty = true;
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if state.desktop_theme == desktop::DesktopTheme::Light
+                                    && !state.picker_open
+                                    && !state.tools_open
+                                {
+                                    if let Some(hits) = state.sim_hits.clone() {
+                                        let (fx, fy) = (wx as f32, wy as f32);
+                                        if hits.sidebar_toggle.contains(fx, fy) {
+                                            state.show_sidebar = !state.show_sidebar;
+                                            state.sync_window_size();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        if hits.sidebar_add.contains(fx, fy) {
+                                            state.picker_open = true;
+                                            state.tools_open = false;
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        if hits.title_zone.contains(fx, fy) {
+                                            state.picker_open = true;
+                                            state.tools_open = false;
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        for (idx, row) in &hits.sidebar_rows {
+                                            if row.contains(fx, fy) {
+                                                if let Some(preset) = DEVICE_PRESETS.get(*idx) {
+                                                    let api = state.session.api_level();
+                                                    state.active_preset = Some(preset);
+                                                    state.session.set_device_info(preset.name, api);
+                                                    state.session.set_size(preset.width, preset.height);
+                                                    state.zoom = preset_zoom(preset);
+                                                    state.sync_window_size();
+                                                    state.session.show_toast(format!("{} aktif", preset.name));
+                                                    state.dirty = true;
+                                                }
+                                                return;
+                                            }
+                                        }
+                                        for (act, r) in &hits.header_buttons {
+                                            if r.contains(fx, fy) {
+                                                use gfx::chrome::SimHeaderAction::*;
+                                                match act {
+                                                    Keyboard => state.session.show_toast("Keyboard host aktif"),
+                                                    Touch => state.session.show_toast("Mode sentuh aktif"),
+                                                    ZoomOut => state.zoom_preset = desktop::ZoomPreset::SeventyFive,
+                                                    ZoomFit => state.zoom_preset = desktop::ZoomPreset::Fit,
+                                                    ZoomActual => state.zoom_preset = desktop::ZoomPreset::Hundred,
+                                                    ZoomIn => state.zoom_preset = desktop::ZoomPreset::Hundred,
+                                                    Bezel => {
+                                                        state.show_bezel = !state.show_bezel;
+                                                        state.sync_window_size();
+                                                    }
+                                                    Features => {
+                                                        state.tools_open = !state.tools_open;
+                                                        state.picker_open = false;
+                                                    }
+                                                    Theme => {
+                                                        state.toggle_guest_theme();
+                                                        state.push_log('D', "Theme", "Toggled guest dark/light mode");
+                                                    }
+                                                    Screenshot => {
+                                                        state.show_inspector = !state.show_inspector;
+                                                        state.sync_window_size();
+                                                        state.push_log('I', "Inspector", if state.show_inspector { "Opened developer inspector" } else { "Closed developer inspector" });
+                                                    }
+                                                    Info => {
+                                                        state.show_inspector = true;
+                                                        state.inspector_tab = gfx::chrome::InspectorTab::Info;
+                                                        state.sync_window_size();
+                                                    }
+                                                }
+                                                state.dirty = true;
+                                                return;
+                                            }
+                                        }
+                                        for (i, r) in hits.dock_buttons.iter().enumerate() {
+                                            if r.contains(fx, fy) {
+                                                match i {
+                                                    0 => { let _ = state.session.press_back(); }
+                                                    1 => state.session.press_home(),
+                                                    2 => state.session.show_recents(),
+                                                    3 => state.take_screenshot(),
+                                                    4 => state.session.toggle_power_lock(),
+                                                    _ => state.rotate(),
+                                                }
+                                                state.dirty = true;
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if state.tools_open {
                                     let tx = TOOLS_X.min(lay.chrome.win_w - TOOLS_W - 8.0).max(8.0);
                                     let ty0 = PICKER_Y + 26.0;
@@ -1626,27 +2482,27 @@ fn run_window(
                                         bezel.w as f64,
                                         bezel.h as f64,
                                     );
-                                    if state.show_bezel && wx >= bx - 10.0 && wx <= bx + 4.0 {
-                                        if wy >= by + bh * 0.14 && wy <= by + bh * 0.22 {
+                                    // Clickable hardware buttons on the right bezel edge
+                                    // matching real Pixel hardware (Power top, Volume below).
+                                    if state.show_bezel
+                                        && wx >= bx + bw - 4.0
+                                        && wx <= bx + bw + 10.0
+                                    {
+                                        if wy >= by + bh * 0.19 && wy <= by + bh * 0.27 {
+                                            state.session.toggle_power_lock();
+                                            state.dirty = true;
+                                            return;
+                                        }
+                                        if wy >= by + bh * 0.28 && wy <= by + bh * 0.345 {
                                             state.session.volume_up();
                                             state.dirty = true;
                                             return;
                                         }
-                                        if wy >= by + bh * 0.23 && wy <= by + bh * 0.34 {
+                                        if wy > by + bh * 0.345 && wy <= by + bh * 0.415 {
                                             state.session.volume_down();
                                             state.dirty = true;
                                             return;
                                         }
-                                    }
-                                    if state.show_bezel
-                                        && wx >= bx + bw - 4.0
-                                        && wx <= bx + bw + 10.0
-                                        && wy >= by + bh * 0.18
-                                        && wy <= by + bh * 0.30
-                                    {
-                                        state.session.toggle_power_lock();
-                                        state.dirty = true;
-                                        return;
                                     }
 
                                     // Press inside the guest screen:
@@ -2006,21 +2862,97 @@ fn run_window(
                             let guest_light = !state.session.is_dark_mode();
                             match state.session.draw_frame() {
                                 Ok(screen_fb) => {
-                                    compose_simulator_frame(
-                                        &mut state.composed_buf,
-                                        screen_fb,
-                                        &lay,
-                                        &dev_name,
-                                        api_level,
-                                        show_bezel,
-                                        picker_open,
-                                        tools_open,
-                                        desktop_theme,
-                                        hover,
-                                        drop_active,
-                                        anim_scale,
-                                        guest_light,
-                                    );
+                                    if desktop_theme == desktop::DesktopTheme::Light {
+                                        let hits = compose_exact_sim_frame(
+                                            &mut state.composed_buf,
+                                            screen_fb,
+                                            &lay,
+                                            &dev_name,
+                                            api_level,
+                                            state.show_sidebar,
+                                            show_bezel,
+                                            picker_open,
+                                            tools_open,
+                                            state.hover_header,
+                                            drop_active,
+                                            anim_scale,
+                                            guest_light,
+                                        );
+                                        state.sim_hits = Some(hits);
+                                        if state.show_inspector {
+                                            if let Some(out_fb) = state.composed_buf.as_mut() {
+                                                let panel_x = (lay.chrome.win_w - gfx::chrome::DEV_INSPECTOR_W).max(0.0);
+                                                let view_logs: Vec<gfx::chrome::InspectorLog<'_>> = state
+                                                    .live_logs
+                                                    .iter()
+                                                    .rev()
+                                                    .take(12)
+                                                    .map(|l| gfx::chrome::InspectorLog {
+                                                        level: l.level,
+                                                        tag: &l.tag,
+                                                        time: &l.time,
+                                                        message: &l.message,
+                                                    })
+                                                    .collect();
+                                                let res = format!("{}×{}", state.session.width(), state.session.height());
+                                                let hits_insp = gfx::chrome::draw_dev_inspector_ex(
+                                                    out_fb,
+                                                    panel_x,
+                                                    lay.chrome.win_h,
+                                                    state.inspector_tab,
+                                                    state.log_filter,
+                                                    &view_logs,
+                                                    &dev_name,
+                                                    api_level,
+                                                    &res,
+                                                );
+                                                state.inspector_hits = Some((
+                                                    hits_insp.close,
+                                                    hits_insp.tabs,
+                                                    hits_insp.clear_logs,
+                                                ));
+                                                if state.inspector_tab == gfx::chrome::InspectorTab::Controls {
+                                                    let theme_s = if state.session.is_dark_mode() { "Gelap" } else { "Terang" };
+                                                    let bat_s = format!("{}%", state.session.sensors.battery_pct);
+                                                    let net_s = format!("{:?}", state.session.sensors.network);
+                                                    let gps_s = state.session.sensors.gps_label.clone();
+                                                    let anim_s = format!("{:.1}x", state.session.sensors.animator_duration_scale);
+                                                    let vals = gfx::chrome::InspectorControlValues {
+                                                        theme_label: theme_s,
+                                                        battery_label: &bat_s,
+                                                        network_label: &net_s,
+                                                        gps_label: &gps_s,
+                                                        anim_label: &anim_s,
+                                                    };
+                                                    state.inspector_ctrl_hits = Some(
+                                                        gfx::chrome::draw_inspector_controls_interactive(out_fb, panel_x, &vals),
+                                                    );
+                                                } else {
+                                                    state.inspector_ctrl_hits = None;
+                                                }
+                                            }
+                                        } else {
+                                            state.inspector_hits = None;
+                                            state.inspector_ctrl_hits = None;
+                                        }
+                                    } else {
+                                        compose_simulator_frame(
+                                            &mut state.composed_buf,
+                                            screen_fb,
+                                            &lay,
+                                            &dev_name,
+                                            api_level,
+                                            show_bezel,
+                                            picker_open,
+                                            tools_open,
+                                            desktop_theme,
+                                            hover,
+                                            drop_active,
+                                            anim_scale,
+                                            guest_light,
+                                        );
+                                        state.sim_hits = None;
+                                    }
                                     if let (Some(p), Some(fb)) =
                                         (&mut state.presenter, state.composed_buf.as_ref())
                                     {
@@ -3095,5 +4027,181 @@ mod chrome_integration_tests {
         assert_eq!(scaled.toolbar, layout.chrome.toolbar);
         let same = scaled_chrome_layout(&layout.chrome, 1.0);
         assert_eq!(same, layout.chrome);
+    }
+
+    #[test]
+    fn render_exact_sim_window_screenshot() {
+        let mut session = engine::DeviceSession::new(
+            None,
+            Vec::new(),
+            412,
+            915,
+            Vec::<u8>::new(),
+        );
+        session.set_device_info("Pixel 9 Pro", 33);
+        session.set_render_scale(1.0);
+        session.press_home();
+        session.sensors.override_time = Some("21:44".to_string());
+        session.sensors.weather_c = 28;
+        session.sensors.gps_label = "Jakarta".to_string();
+        session.sensors.reduce_motion = true;
+        let (win_w, win_h) = exact_window_for_device(412, 915, true);
+        let mut chrome = gfx::chrome::compute_sim_canvas_chrome(
+            win_w as f32,
+            win_h as f32,
+            gfx::chrome::SIM_SIDEBAR_W,
+            412.0,
+            915.0,
+            true,
+        );
+        if let Some(p) = device::DevicePreset::by_name("Pixel 9 Pro") {
+            apply_device_preset(&mut chrome, p, 412);
+        }
+        let layout = SimulatorLayout {
+            chrome,
+            dev_w: 412,
+            preset: device::DevicePreset::by_name("Pixel 9 Pro"),
+        };
+        session.set_host_draws_cutout(layout.host_draws_cutout());
+        let screen_fb = session.draw_frame().expect("draw guest home");
+        let mut out = None;
+        let hits = compose_exact_sim_frame(
+            &mut out,
+            screen_fb,
+            &layout,
+            "Pixel 9 Pro",
+            33,
+            true,
+            true,
+            false,
+            false,
+            None,
+            false,
+            1.0,
+            false,
+        );
+        assert_eq!(hits.dock_buttons.len(), 6);
+        assert_eq!(hits.header_buttons.len(), 11);
+        let png = out.expect("composed").encode_png().expect("png");
+        let target = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/exact-sim-window.png");
+        std::fs::write(&target, png).expect("write exact-sim-window.png");
+
+        // Also render Simulator + right `Inspektor Developer` panel (matching uploaded Image 0).
+        let insp_w = win_w + gfx::chrome::DEV_INSPECTOR_W as u32;
+        let mut insp_fb = gfx::Framebuffer::new(insp_w, win_h, 0xFFFF_FFFF);
+        let mut insp_chrome = gfx::chrome::compute_sim_canvas_chrome(
+            win_w as f32,
+            win_h as f32,
+            gfx::chrome::SIM_SIDEBAR_W,
+            412.0,
+            915.0,
+            true,
+        );
+        if let Some(p) = device::DevicePreset::by_name("Pixel 9 Pro") {
+            apply_device_preset(&mut insp_chrome, p, 412);
+        }
+        let insp_lay = SimulatorLayout {
+            chrome: insp_chrome,
+            dev_w: 412,
+            preset: device::DevicePreset::by_name("Pixel 9 Pro"),
+        };
+        let mut left_slot = None;
+        compose_exact_sim_frame(
+            &mut left_slot,
+            screen_fb,
+            &insp_lay,
+            "Pixel 9 Pro",
+            36,
+            true,
+            true,
+            false,
+            false,
+            None,
+            false,
+            1.0,
+            false,
+        );
+        if let Some(left) = left_slot {
+            insp_fb.blit_rounded_scaled(&left, 0.0, 0.0, win_w as f32, win_h as f32, 0.0);
+        }
+        let logs = [
+            gfx::chrome::InspectorLog { level: 'I', tag: "ActivityTaskManager", time: "21:44:02.118", message: "Displayed com.droidsim.app/.MainActivity: +142ms" },
+            gfx::chrome::InspectorLog { level: 'D', tag: "SurfaceFlinger", time: "21:44:02.490", message: "Set active display mode: 120Hz (1280x2856)" },
+            gfx::chrome::InspectorLog { level: 'W', tag: "Choreographer", time: "21:44:03.014", message: "Skipped 2 frames on cold shader compile" },
+            gfx::chrome::InspectorLog { level: 'E', tag: "OkHttp", time: "21:44:04.882", message: "Timeout saat menghubungkan ke 10.0.2.2:8080" },
+        ];
+        gfx::chrome::draw_dev_inspector(
+            &mut insp_fb,
+            win_w as f32,
+            win_h as f32,
+            gfx::chrome::InspectorTab::Logcat,
+            &logs,
+            "Pixel 9 Pro",
+            36,
+            "1280×2856",
+        );
+        let target2 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/exact-sim-inspector.png");
+        std::fs::write(&target2, insp_fb.encode_png().expect("png")).expect("write inspector");
+
+        // Also snapshot interactive `Kontrol` tab inside `Inspektor Developer`.
+        let mut ctrl_fb = insp_fb.clone();
+        gfx::chrome::draw_dev_inspector(
+            &mut ctrl_fb,
+            win_w as f32,
+            win_h as f32,
+            gfx::chrome::InspectorTab::Controls,
+            &logs,
+            "Pixel 9 Pro",
+            36,
+            "1280×2856",
+        );
+        let vals = gfx::chrome::InspectorControlValues {
+            theme_label: "Gelap",
+            battery_label: "84%",
+            network_label: "Wi-Fi",
+            gps_label: "Jakarta",
+            anim_label: "1.0x",
+        };
+        gfx::chrome::draw_inspector_controls_interactive(&mut ctrl_fb, win_w as f32, &vals);
+        let target3 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/exact-inspector-controls.png");
+        std::fs::write(&target3, ctrl_fb.encode_png().expect("png")).expect("write controls");
+
+        // Snapshot live guest screens wrapped inside `Pixel Fold 2 (Open)` and `Automotive 15"`
+        // at their true native aspect ratios (zero stretching).
+        for (fname, gw, gh, out_name) in [
+            ("Pixel Fold 2 (Open)", 800u32, 829u32, "../../target/exact-live-fold-wrap.png"),
+            ("Automotive 15\"", 800u32, 436u32, "../../target/exact-live-car-wrap.png"),
+        ] {
+            let mut s = engine::DeviceSession::new(None, Vec::new(), gw, gh, Vec::<u8>::new());
+            s.set_device_info(fname, 36);
+            s.set_render_scale(1.0);
+            s.press_home();
+            s.sensors.override_time = Some("21:44".to_string());
+            s.sensors.weather_c = 28;
+            s.sensors.gps_label = "Jakarta".to_string();
+            s.sensors.reduce_motion = true;
+            let gfb = s.draw_frame().expect("draw native guest");
+            let mut wfb = None;
+            compose_exact_sim_frame(
+                &mut wfb,
+                gfb,
+                &layout,
+                fname,
+                36,
+                true,
+                true,
+                false,
+                false,
+                None,
+                false,
+                1.0,
+                false,
+            );
+            let out_p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(out_name);
+            std::fs::write(&out_p, wfb.expect("wrap").encode_png().expect("png")).expect("write wrap");
+        }
     }
 }
