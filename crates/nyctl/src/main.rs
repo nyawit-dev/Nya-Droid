@@ -3065,6 +3065,10 @@ fn run_window(
                         if state.session.poll_inbox() || state.session.minute_changed() {
                             state.dirty = true;
                         }
+                        for (lvl, tag, msg) in state.session.drain_logs() {
+                            state.push_log(lvl, &tag, msg);
+                            state.dirty = true;
+                        }
                     }
                     if state.dirty {
                         if let Some(win) = &state.window {

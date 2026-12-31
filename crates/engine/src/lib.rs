@@ -218,6 +218,7 @@ pub struct DeviceSession<W: Write> {
     pub apps: SystemAppsState,
     last_minute: u32,
     pending_thumb_capture: Option<(String, String)>,
+    guest_logs: Vec<(char, String, String)>,
 }
 
 impl<W: Write> DeviceSession<W> {
@@ -291,7 +292,21 @@ impl<W: Write> DeviceSession<W> {
             apps: SystemAppsState::default(),
             last_minute: LocalClock::now().minute,
             pending_thumb_capture: None,
+            guest_logs: Vec::new(),
         }
+    }
+
+    /// Record a live guest/engine logcat entry (capped at 128 entries).
+    pub fn emit_log(&mut self, level: char, tag: &str, msg: impl Into<String>) {
+        if self.guest_logs.len() >= 128 {
+            self.guest_logs.remove(0);
+        }
+        self.guest_logs.push((level, tag.to_string(), msg.into()));
+    }
+
+    /// Drain pending guest/engine logcat entries for host `Inspektor Developer`.
+    pub fn drain_logs(&mut self) -> Vec<(char, String, String)> {
+        std::mem::take(&mut self.guest_logs)
     }
 
     pub fn set_instance_dir(&mut self, dir: PathBuf) {
@@ -525,6 +540,7 @@ impl<W: Write> DeviceSession<W> {
         }
         let now = LocalClock::now().hh_mm();
         self.shade.push(app, title, body, &now, 0xFF6366F1);
+        self.emit_log('I', "NotificationMgr", format!("{app}: {title}"));
     }
 
     pub fn open_url(&mut self, uri: &str) {
@@ -631,6 +647,7 @@ impl<W: Write> DeviceSession<W> {
         self.shade.stage = ShadeStage::Closed;
         self.apps.drawer_open = false;
         self.apps.search_active = false;
+        self.emit_log('I', "ActivityTaskManager", format!("Displayed {id} ({title})"));
         self.apps.context_menu = None;
         self.pending_thumb_capture = Some((id.to_owned(), title.to_owned()));
     }
@@ -1107,7 +1124,9 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        let m = msg.into();
+        self.emit_log('D', "Toast", m.clone());
+        self.toast = Some((m, Instant::now()));
     }
 
     pub fn activity_class(&self) -> Option<&str> {
@@ -4280,6 +4299,7 @@ impl<W: Write> DeviceSession<W> {
         self.show_recents = false;
         self.apps.drawer_open = false;
         self.apps.search_active = false;
+        self.emit_log('I', "ActivityTaskManager", "HOME pressed");
         self.apps.context_menu = None;
         self.shade.stage = ShadeStage::Closed;
         self.quick_settings = false;

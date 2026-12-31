@@ -76,10 +76,18 @@ pub fn find_android_sdk() -> Option<PathBuf> {
 pub fn emulator_exe(sdk: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
+        let latest = sdk.join("emulators").join("latest").join("emulator.exe");
+        if latest.exists() {
+            return latest;
+        }
         sdk.join("emulator").join("emulator.exe")
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let latest = sdk.join("emulators").join("latest").join("emulator");
+        if latest.exists() {
+            return latest;
+        }
         sdk.join("emulator").join("emulator")
     }
 }
@@ -313,7 +321,7 @@ impl AvdSession {
             return Err("Android SDK emulator/adb tidak ditemukan".to_string());
         }
         let serial = format!("emulator-{port}");
-        let child = Command::new(&emu)
+        let mut child = Command::new(&emu)
             .args([
                 "-avd",
                 &avd.name,
@@ -323,8 +331,8 @@ impl AvdSession {
                 "-no-boot-anim",
                 "-no-snapshot-save",
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Gagal jalankan AVD: {e}"))?;
 
@@ -332,6 +340,37 @@ impl AvdSession {
         let frame = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(200)));
         let status = Arc::new(Mutex::new("Memboot Android AVD...".to_string()));
+
+        // Thread 0: surface emulator stdout/stderr (especially ERROR lines) straight to UI.
+        if let Some(stdout) = child.stdout.take() {
+            let logs_c = logs.clone();
+            let status_c = status.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let l = line.trim();
+                    if l.is_empty() {
+                        continue;
+                    }
+                    let is_err = l.starts_with("ERROR") || l.contains("FATAL");
+                    if is_err {
+                        if let Ok(mut st) = status_c.lock() {
+                            *st = l.to_string();
+                        }
+                    }
+                    if let Ok(mut buf) = logs_c.lock() {
+                        if buf.len() >= 180 {
+                            buf.pop_front();
+                        }
+                        buf.push_back(LiveLog {
+                            level: if is_err { 'E' } else { 'I' },
+                            tag: "Emulator".to_string(),
+                            time: "boot".to_string(),
+                            message: l.to_string(),
+                        });
+                    }
+                }
+            });
+        }
 
         // Thread 1: wait for boot + stream screencap PNG frames.
         {
