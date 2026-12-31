@@ -210,6 +210,7 @@ fn run_avd_window(sdk: &std::path::Path, avd: &avd_backend::AvdInfo) -> Result<(
     let mut window: Option<std::sync::Arc<winit::window::Window>> = None;
     let mut cursor: Option<(f64, f64)> = None;
     let mut drag_start: Option<(i32, i32)> = None;
+    let mut drop_hover = false;
     let mut insp_hits: Option<(gfx::chrome::ChromeRect, [gfx::chrome::ChromeRect; 3], gfx::chrome::ChromeRect)> = None;
     let mut dock_hits: [gfx::chrome::ChromeRect; 6] = [gfx::chrome::ChromeRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; 6];
     let mut last_screen = gfx::chrome::ChromeRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
@@ -234,7 +235,10 @@ fn run_avd_window(sdk: &std::path::Path, avd: &avd_backend::AvdInfo) -> Result<(
             }
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => elwt.exit(),
+                WindowEvent::HoveredFile(_) => drop_hover = true,
+                WindowEvent::HoveredFileCancelled => drop_hover = false,
                 WindowEvent::DroppedFile(path) => {
+                    drop_hover = false;
                     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
                         session.install_apk(path);
                     }
@@ -405,6 +409,20 @@ fn run_avd_window(sdk: &std::path::Path, avd: &avd_backend::AvdInfo) -> Result<(
                     } else {
                         None
                     };
+                    if drop_hover {
+                        desktop::draw_drop_overlay(
+                            &mut fb,
+                            desktop::DesktopTheme::Light,
+                            Some("Drop APK to install on live AVD"),
+                        );
+                    }
+                    if drop_hover {
+                        desktop::draw_drop_overlay(
+                            &mut fb,
+                            desktop::DesktopTheme::Light,
+                            Some("Drop APK to install on live AVD"),
+                        );
+                    }
                     if let Some(p) = &mut presenter {
                         let _ = p.present(&fb);
                     }
@@ -1587,7 +1605,11 @@ struct BootWindowApp {
     inspector_tab: gfx::chrome::InspectorTab,
     log_filter: gfx::chrome::LogLevelFilter,
     inspector_hits: Option<(gfx::chrome::ChromeRect, [gfx::chrome::ChromeRect; 3], gfx::chrome::ChromeRect)>,
-    inspector_ctrl_hits: Option<[gfx::chrome::ChromeRect; 7]>,
+    inspector_ctrl_hits: Option<[gfx::chrome::ChromeRect; 11]>,
+    always_on_top: bool,
+    recording: bool,
+    record_dir: Option<std::path::PathBuf>,
+    record_seq: u32,
     live_logs: Vec<avd_backend::LiveLog>,
 }
 
@@ -1829,6 +1851,10 @@ fn run_window(
         log_filter: gfx::chrome::LogLevelFilter::All,
         inspector_hits: None,
         inspector_ctrl_hits: None,
+        always_on_top: false,
+        recording: false,
+        record_dir: None,
+        record_seq: 0,
         live_logs: vec![
             avd_backend::LiveLog { level: 'I', tag: "ActivityTaskManager".into(), time: "init".into(), message: "NyawitDroid Simulator ready".into() },
             avd_backend::LiveLog { level: 'I', tag: "ADB".into(), time: "init".into(), message: "emulator-5554 · Terhubung".into() },
@@ -2134,15 +2160,45 @@ fn run_window(
                                                         }
                                                         5 => {
                                                             let cur = state.session.sensors.animator_duration_scale;
-                                                            let next = if cur <= 0.01 { 1.0 } else if cur < 1.5 { 2.0 } else { 0.0 };
+                                                            let next = if (cur - 1.0).abs() < 0.05 { 0.2 } else if cur > 0.05 && cur < 0.5 { 0.0 } else if cur <= 0.05 { 2.0 } else { 1.0 };
                                                             state.session.sensors.animator_duration_scale = next;
                                                             state.session.sensors.transition_anim_scale = next;
                                                             state.session.sensors.window_anim_scale = next;
                                                             state.push_log('I', "Anim", format!("Scale {next:.1}x"));
                                                         }
-                                                        _ => {
+                                                        6 => {
                                                             state.rotate();
                                                             state.push_log('I', "Display", "Rotated screen");
+                                                        }
+                                                        7 => {
+                                                            state.session.sensors.override_time = Some("09:41".to_owned());
+                                                            state.session.sensors.battery_pct = 100;
+                                                            state.session.sensors.battery_charging = false;
+                                                            state.session.sensors.network = engine::sensors::NetworkMode::Wifi;
+                                                            state.session.save_state();
+                                                            state.session.show_toast("Status bar 09:41");
+                                                            state.push_log('I', "StatusBar", "Clean override 09:41 · 100%");
+                                                        }
+                                                        8 => {
+                                                            state.always_on_top = !state.always_on_top;
+                                                            if let Some(w) = &state.window {
+                                                                w.set_window_level(if state.always_on_top {
+                                                                    winit::window::WindowLevel::AlwaysOnTop
+                                                                } else {
+                                                                    winit::window::WindowLevel::Normal
+                                                                });
+                                                            }
+                                                            state.push_log('I', "Window", if state.always_on_top { "Always on Top ON" } else { "Always on Top OFF" });
+                                                        }
+                                                        9 => {
+                                                            state.session.push_notification("NyawitDroid", "Test Notification", "Simulasi push notif langsung!");
+                                                            state.push_log('I', "Notif", "Sent test push notification");
+                                                        }
+                                                        _ => {
+                                                            let snap_name = format!("quick-{}", state.shot_counter + 1);
+                                                            let _ = snapshot::save(&state.instance_dir, &snap_name);
+                                                            state.session.show_toast(format!("Snapshot {snap_name}"));
+                                                            state.push_log('I', "Snapshot", format!("Saved {snap_name}"));
                                                         }
                                                     }
                                                     state.dirty = true;
@@ -2269,7 +2325,22 @@ fn run_window(
                                                     1 => state.session.press_home(),
                                                     2 => state.session.show_recents(),
                                                     3 => state.take_screenshot(),
-                                                    4 => state.session.toggle_power_lock(),
+                                                    4 => {
+                                                        state.recording = !state.recording;
+                                                        if state.recording {
+                                                            let dir = state.instance_dir.join("screenshots").join("rec-latest");
+                                                            let _ = std::fs::create_dir_all(&dir);
+                                                            state.record_dir = Some(dir);
+                                                            state.record_seq = 0;
+                                                            state.session.show_toast("Merekam layar...");
+                                                            state.push_log('I', "Recorder", "Started frame recording");
+                                                        } else {
+                                                            let saved = state.record_seq;
+                                                            state.record_dir = None;
+                                                            state.session.show_toast(format!("Rekaman selesai ({saved} frame)"));
+                                                            state.push_log('I', "Recorder", format!("Stopped ({saved} frames saved)"));
+                                                        }
+                                                    }
                                                     _ => state.rotate(),
                                                 }
                                                 state.dirty = true;
@@ -2862,6 +2933,11 @@ fn run_window(
                             let guest_light = !state.session.is_dark_mode();
                             match state.session.draw_frame() {
                                 Ok(screen_fb) => {
+                                    let rec_png = if state.recording && state.record_seq < 300 {
+                                        screen_fb.encode_png().ok()
+                                    } else {
+                                        None
+                                    };
                                     if desktop_theme == desktop::DesktopTheme::Light {
                                         let hits = compose_exact_sim_frame(
                                             &mut state.composed_buf,
@@ -2923,6 +2999,8 @@ fn run_window(
                                                         network_label: &net_s,
                                                         gps_label: &gps_s,
                                                         anim_label: &anim_s,
+                                                        always_on_top: state.always_on_top,
+                                                        recording: state.recording,
                                                     };
                                                     state.inspector_ctrl_hits = Some(
                                                         gfx::chrome::draw_inspector_controls_interactive(out_fb, panel_x, &vals),
@@ -2952,6 +3030,16 @@ fn run_window(
                                             guest_light,
                                         );
                                         state.sim_hits = None;
+                                    }
+                                    if state.recording {
+                                        if let (Some(dir), Some(out_fb)) = (&state.record_dir, state.composed_buf.as_mut()) {
+                                            out_fb.fill_circle(lay.chrome.bezel.x + lay.chrome.bezel.w + 18.0, lay.chrome.bezel.y + 18.0, 5.5, 0xFFDC_2626);
+                                            if let Some(png) = rec_png {
+                                                let fp = dir.join(format!("frame-{:04}.png", state.record_seq));
+                                                let _ = std::fs::write(fp, png);
+                                                state.record_seq += 1;
+                                            }
+                                        }
                                     }
                                     if let (Some(p), Some(fb)) =
                                         (&mut state.presenter, state.composed_buf.as_ref())
@@ -4163,6 +4251,8 @@ mod chrome_integration_tests {
             network_label: "Wi-Fi",
             gps_label: "Jakarta",
             anim_label: "1.0x",
+            always_on_top: false,
+            recording: false,
         };
         gfx::chrome::draw_inspector_controls_interactive(&mut ctrl_fb, win_w as f32, &vals);
         let target3 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

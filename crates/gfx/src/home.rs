@@ -332,7 +332,7 @@ pub fn draw_search_and_dock(
     query: &str,
     skin: &AndroidSkin,
 ) {
-    if skin.api == 33 {
+    if skin.api == 33 || skin.api == 36 {
         // Clean pure-white search pill with magnifier + mic + lens icons
         // and bare wallpaper dock matching Reference Image 2.
         let s = layout.search;

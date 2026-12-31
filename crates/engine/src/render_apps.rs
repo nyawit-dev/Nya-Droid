@@ -27,7 +27,7 @@ pub fn draw_builtin_icon(
     skin: &AndroidSkin,
 ) {
     draw_icon_shape(fb, cx, cy + 1.5, r, 0x3300_0000, skin);
-    if skin.api == 33 {
+    if skin.api == 33 || skin.api == 36 {
         // Sage/Forest/Mint/Cream palette matching Reference Image 2.
         let (tile, glyph) = match kind {
             0 | 11 => (0xFF0B_5D38, 0xFFFF_FFFF), // Settings, Phone: deep forest

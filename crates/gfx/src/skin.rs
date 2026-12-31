@@ -58,10 +58,10 @@ pub struct AndroidSkin {
 
 impl AndroidSkin {
     /// API levels with a dedicated era skin.
-    pub const SUPPORTED: [u32; 6] = [30, 31, 32, 33, 34, 35];
+    pub const SUPPORTED: [u32; 7] = [30, 31, 32, 33, 34, 35, 36];
 
     /// Skin for `api`, clamped to the supported range: below 30 uses
-    /// the Android 11 skin, above 35 uses the Android 15 skin.
+    /// the Android 11 skin, above 36 uses the Android 16 skin.
     pub fn for_api(api: u32) -> Self {
         match api {
             0..=30 => Self {
@@ -158,7 +158,7 @@ impl AndroidSkin {
                 battery_percent_inside: true,
                 nav_pill_width: 104.0,
             },
-            _ => Self {
+            35 => Self {
                 // Android 15: vibrant accent, rounded-square icons,
                 // tighter radii, shorter gesture pill.
                 api: 35,
@@ -176,6 +176,24 @@ impl AndroidSkin {
                 status_clock_size: 15.0,
                 battery_percent_inside: true,
                 nav_pill_width: 92.0,
+            },
+            _ => Self {
+                // Android 16: Material 3 Expressive sage/forest matching reference images.
+                api: 36,
+                release: "16",
+                era: "Material 3 Expressive",
+                accent: 0xFF0A_5734,
+                accent_soft: 0xFFCC_E9D6,
+                icon_shape: IconShape::RoundedSquare,
+                themed_icons: true,
+                qs_style: QsStyle::TonalPills,
+                notif_radius: 24.0,
+                tile_radius: 24.0,
+                dock_glass: true,
+                glance_big_clock: false,
+                status_clock_size: 14.0,
+                battery_percent_inside: false,
+                nav_pill_width: 112.0,
             },
         }
     }
@@ -430,19 +448,35 @@ fn era_palette(api: u32, dark: bool) -> [[f32; 3]; 5] {
             hex(0x9575CD),
             hex(0xD1C4E9),
         ],
-        (_, true) => [
+        (35, true) => [
             hex(0x2E0E24),
             hex(0x3D1230),
             hex(0xC2187A),
             hex(0xFF7043),
             hex(0x7C4DFF),
         ],
-        (_, false) => [
+        (35, false) => [
             hex(0xFFF0F5),
             hex(0xFFE8E0),
             hex(0xF06292),
             hex(0xFFAB91),
             hex(0xBA68C8),
+        ],
+        (_, true) => [
+            // Android 16 Material 3 Expressive sage silk (deep forest organic wave).
+            hex(0x24332A),
+            hex(0x18241D),
+            hex(0x4C6656),
+            hex(0x8AA493),
+            hex(0x364D3E),
+        ],
+        (_, false) => [
+            // Android 16 sage silk (light theme, white text remains crisp).
+            hex(0x2E3F35),
+            hex(0x202D25),
+            hex(0x647E6E),
+            hex(0xA2B9AA),
+            hex(0x42574A),
         ],
     }
 }
@@ -553,7 +587,7 @@ impl Framebuffer {
         static CACHE: OnceLock<Mutex<Option<WallCache>>> = OnceLock::new();
         let mutex = CACHE.get_or_init(|| Mutex::new(None));
         let preset = preset % 4;
-        let api = skin.api.clamp(30, 35);
+        let api = skin.api.clamp(30, 36);
         let cw = (self.width as f32 / self.scale).round().max(1.0) as u32;
         let ch = (self.height as f32 / self.scale).round().max(1.0) as u32;
         // Final-size cache: skip the per-frame bilinear upsample entirely
@@ -704,11 +738,11 @@ mod tests {
 
     #[test]
     fn supported_range_and_clamping() {
-        assert_eq!(AndroidSkin::SUPPORTED, [30, 31, 32, 33, 34, 35]);
+        assert_eq!(AndroidSkin::SUPPORTED, [30, 31, 32, 33, 34, 35, 36]);
         assert_eq!(AndroidSkin::for_api(0).api, 30);
         assert_eq!(AndroidSkin::for_api(29).api, 30);
-        assert_eq!(AndroidSkin::for_api(36).api, 35);
-        assert_eq!(AndroidSkin::for_api(999).api, 35);
+        assert_eq!(AndroidSkin::for_api(36).api, 36);
+        assert_eq!(AndroidSkin::for_api(999).api, 36);
         for api in AndroidSkin::SUPPORTED {
             assert_eq!(AndroidSkin::for_api(api).api, api);
         }

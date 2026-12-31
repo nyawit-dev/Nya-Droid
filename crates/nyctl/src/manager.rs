@@ -27,7 +27,7 @@ const DANGER_BG: u32 = 0xFFFE_E2E2;
 
 const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 24.0;
-const MANAGER_APIS: [u32; 6] = [30, 31, 32, 33, 34, 35];
+const MANAGER_APIS: [u32; 7] = [30, 31, 32, 33, 34, 35, 36];
 const WALL_NAMES: [&str; 4] = ["Sage Silk", "Ocean", "Sunset", "Slate"];
 
 #[derive(Debug, Clone)]
@@ -196,6 +196,9 @@ fn save_draft_settings(inst: &device::DeviceInstance, draft: &ManagerDraft) {
 }
 
 fn api_release(api: u32) -> &'static str {
+    if api >= 36 {
+        return "Android 16";
+    }
     SDK_PRESETS
         .iter()
         .find(|(a, _)| *a == api)
@@ -279,6 +282,7 @@ enum ActiveModal {
     None,
     Create,
     Settings,
+    SdkManager,
 }
 
 #[derive(Debug, Clone)]
@@ -536,6 +540,12 @@ impl ManagerLayout {
                 }
                 return None;
             }
+            ActiveModal::SdkManager => {
+                if self.modal_close.contains(x, y) || !self.modal.contains(x, y) {
+                    return Some(CloseModal);
+                }
+                return None;
+            }
             ActiveModal::None => {}
         }
         if self.create_btn.contains(x, y) || self.sidebar_add.contains(x, y) {
@@ -595,6 +605,10 @@ struct ManagerApp {
     gallery_hits: Option<crate::gallery::GalleryHits>,
     sdk_banner_title: String,
     sdk_banner_sub: String,
+    search_query: String,
+    search_focused: bool,
+    sdk_images: Vec<crate::avd_backend::SdkImageInfo>,
+    sdk_avds: Vec<crate::avd_backend::AvdInfo>,
 }
 
 impl ManagerApp {
@@ -981,10 +995,12 @@ fn draw_manager_frame(state: &mut ManagerApp) {
     let running_keys: std::collections::HashSet<String> = state.running.keys().cloned().collect();
 
     // 1. Unified left sage-mint sidebar (shared with Simulator Window!)
+    let sq = state.search_query.trim().to_ascii_lowercase();
     let sb_items: Vec<SidebarDevice<'_>> = state
         .entries
         .iter()
         .enumerate()
+        .filter(|(_, e)| sq.is_empty() || e.inst.name.to_ascii_lowercase().contains(&sq))
         .map(|(i, e)| {
             let run = running_keys.contains(&*e.inst.dir.to_string_lossy());
             let ver = format!(
@@ -1012,7 +1028,7 @@ fn draw_manager_frame(state: &mut ManagerApp) {
             }
         })
         .collect();
-    draw_sage_sidebar(fb, SIDEBAR_W, state.win_h, "", &sb_items);
+    draw_sage_sidebar(fb, SIDEBAR_W, state.win_h, &state.search_query, &sb_items);
 
     // 2. Main pure-white header
     let mx = SIDEBAR_W + PAD;
@@ -1166,9 +1182,65 @@ fn draw_manager_frame(state: &mut ManagerApp) {
         fb.draw_text(&state.status, mx, state.win_h - 10.0, 10.5, FOREST);
     }
 
-    // 6. Optional Modal Overlay (Create or Settings/Apps)
+    // 6. Optional Modal Overlay (Create, Settings/Apps, or SDK Manager)
     match state.modal {
         ActiveModal::None => {}
+        ActiveModal::SdkManager => {
+            fb.fill_scrim(0.28);
+            let m = lay.modal;
+            for i in 0..3 {
+                let e = 4.0 + i as f32 * 5.0;
+                let a = [28u8, 18, 9][i];
+                fb.fill_round_rect_alpha(m.x - e, m.y - e + 6.0, m.w + e * 2.0, m.h + e * 2.0, 16.0 + e, (a as u32) << 24 | 0x0F_1D15);
+            }
+            fb.fill_round_rect(m.x, m.y, m.w, m.h, 16.0, BG_WHITE);
+            fb.stroke_round_rect(m.x, m.y, m.w, m.h, 16.0, 1.0, BORDER_SAGE);
+            fb.draw_text("Kelola Android SDK Image", m.x + 22.0, m.y + 32.0, 15.0, INK);
+            let (cx, cy) = (lay.modal_close.center_x(), lay.modal_close.center_y());
+            fb.draw_line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 1.5, MUTED);
+            fb.draw_line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, 1.5, MUTED);
+            fb.fill_rect(m.x + 20.0, m.y + 50.0, m.x + m.w - 20.0, m.y + 51.0, BORDER_LIGHT);
+
+            fb.draw_text(&state.sdk_banner_title, m.x + 22.0, m.y + 76.0, 12.0, FOREST);
+            let sub = gfx::home::truncate_label(fb, &state.sdk_banner_sub, 10.2, m.w - 44.0);
+            fb.draw_text(&sub, m.x + 22.0, m.y + 94.0, 10.2, MUTED);
+
+            fb.draw_text("SYSTEM IMAGES TERPASANG", m.x + 22.0, m.y + 126.0, 9.8, MUTED);
+            let mut sy = m.y + 138.0;
+            if state.sdk_images.is_empty() {
+                fb.fill_round_rect(m.x + 22.0, sy, m.w - 44.0, 42.0, 10.0, BG_SAGE_SOFT);
+                fb.draw_text("Hanya runtime clean-room (API 30-36)", m.x + 34.0, sy + 25.0, 11.0, INK);
+                sy += 52.0;
+            } else {
+                for img in state.sdk_images.iter().take(4) {
+                    fb.fill_round_rect(m.x + 22.0, sy, m.w - 44.0, 44.0, 10.0, BG_SAGE_SOFT);
+                    fb.stroke_round_rect(m.x + 22.0, sy, m.w - 44.0, 44.0, 10.0, 0.8, BORDER_SAGE);
+                    fb.draw_text(&format!("{} · {}", img.api_dir, img.abi), m.x + 34.0, sy + 19.0, 11.2, INK);
+                    fb.draw_text(&img.tag, m.x + 34.0, sy + 34.0, 9.8, MUTED);
+                    sy += 52.0;
+                }
+            }
+
+            fb.draw_text("AVD TERDETEKSI (WHPX)", m.x + 22.0, sy + 16.0, 9.8, MUTED);
+            sy += 26.0;
+            if state.sdk_avds.is_empty() {
+                fb.draw_text("Belum ada AVD ditemukan.", m.x + 22.0, sy + 16.0, 11.0, MUTED);
+            } else {
+                for avd in state.sdk_avds.iter().take(3) {
+                    fb.fill_round_rect(m.x + 22.0, sy, m.w - 44.0, 46.0, 10.0, BG_WHITE);
+                    fb.stroke_round_rect(m.x + 22.0, sy, m.w - 44.0, 46.0, 10.0, 0.9, BORDER_SAGE);
+                    fb.draw_text(&avd.name, m.x + 34.0, sy + 20.0, 11.5, INK);
+                    fb.draw_text(
+                        &format!("API {} · {}×{} · {} MB · {}", avd.api_level, avd.width, avd.height, avd.ram_mb, avd.abi),
+                        m.x + 34.0,
+                        sy + 35.0,
+                        9.6,
+                        MUTED,
+                    );
+                    sy += 54.0;
+                }
+            }
+        }
         ActiveModal::Create => {
             fb.fill_scrim(0.28);
             let m = lay.modal;
@@ -1314,21 +1386,26 @@ pub(crate) fn run_manager_window(
         .first()
         .and_then(|e| engine::list_installed_apps(&e.inst.dir).ok())
         .unwrap_or_default();
-    let (sdk_banner_title, sdk_banner_sub) = match crate::avd_backend::find_android_sdk() {
-        Some(sdk) => {
-            let imgs = crate::avd_backend::list_system_images(&sdk);
-            let avds = crate::avd_backend::list_avds(&sdk);
-            let accel = crate::avd_backend::accel_status(&sdk);
-            (
-                format!("Android SDK Terdeteksi · {} System Image · {} AVD", imgs.len(), avds.len()),
-                format!("{} · {} · ADB Siap", accel, sdk.display()),
-            )
-        }
-        None => (
-            "Android SDK System Images (API 30-35)".to_string(),
-            format!("Clean-Room {} · Snapshot Cepat · ADB Auto-Register", host_abi()),
-        ),
-    };
+    let (sdk_banner_title, sdk_banner_sub, sdk_images, sdk_avds) =
+        match crate::avd_backend::find_android_sdk() {
+            Some(sdk) => {
+                let imgs = crate::avd_backend::list_system_images(&sdk);
+                let avds = crate::avd_backend::list_avds(&sdk);
+                let accel = crate::avd_backend::accel_status(&sdk);
+                (
+                    format!("Android SDK Terdeteksi · {} System Image · {} AVD", imgs.len(), avds.len()),
+                    format!("{} · {} · ADB Siap", accel, sdk.display()),
+                    imgs,
+                    avds,
+                )
+            }
+            None => (
+                "Android SDK System Images (API 30-36)".to_string(),
+                format!("Clean-Room {} · Snapshot Cepat · ADB Auto-Register", host_abi()),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
     let mut state = ManagerApp {
         devices_dir,
         default_dir,
@@ -1358,6 +1435,10 @@ pub(crate) fn run_manager_window(
         gallery_hits: None,
         sdk_banner_title,
         sdk_banner_sub,
+        search_query: String::new(),
+        search_focused: false,
+        sdk_images,
+        sdk_avds,
     };
 
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
@@ -1478,21 +1559,16 @@ pub(crate) fn run_manager_window(
                             }
                             return;
                         }
+                        // Click on sidebar search pill (`12, 54, SIDEBAR_W-24, 28`)
+                        let search_r = ChromeRect { x: 12.0, y: 54.0, w: SIDEBAR_W - 24.0, h: 28.0 };
+                        state.search_focused = search_r.contains(lx, ly);
+                        if state.search_focused {
+                            state.dirty = true;
+                            return;
+                        }
                         let lay = manager_layout(state.win_w, state.win_h, &state.entries, state.filter);
                         if lay.sdk_btn.contains(lx, ly) {
-                            if let Some(sdk) = crate::avd_backend::find_android_sdk() {
-                                if let Some(avd) = crate::avd_backend::list_avds(&sdk).into_iter().next() {
-                                    if let Ok(exe) = std::env::current_exe() {
-                                        let _ = std::process::Command::new(exe)
-                                            .args(["avd", &avd.name])
-                                            .spawn();
-                                        state.status = format!("Membuka AVD WHPX: {}", avd.name);
-                                        state.dirty = true;
-                                        return;
-                                    }
-                                }
-                            }
-                            state.status = state.sdk_banner_title.clone();
+                            state.modal = ActiveModal::SdkManager;
                             state.dirty = true;
                             return;
                         }
@@ -1502,15 +1578,33 @@ pub(crate) fn run_manager_window(
                     }
                 }
                 WindowEvent::KeyboardInput { event: ke, .. } => {
-                    if ke.state == ElementState::Pressed && ke.physical_key == PhysicalKey::Code(KeyCode::Escape) {
-                        if state.view_gallery {
-                            state.view_gallery = false;
-                            state.dirty = true;
-                        } else if !matches!(state.modal, ActiveModal::None) {
-                            state.modal = ActiveModal::None;
-                            state.dirty = true;
-                        } else {
-                            elwt.exit();
+                    if ke.state == ElementState::Pressed {
+                        if ke.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                            if !state.search_query.is_empty() {
+                                state.search_query.clear();
+                                state.search_focused = false;
+                                state.dirty = true;
+                            } else if state.view_gallery {
+                                state.view_gallery = false;
+                                state.dirty = true;
+                            } else if !matches!(state.modal, ActiveModal::None) {
+                                state.modal = ActiveModal::None;
+                                state.dirty = true;
+                            } else {
+                                elwt.exit();
+                            }
+                        } else if state.search_focused {
+                            if ke.physical_key == PhysicalKey::Code(KeyCode::Backspace) {
+                                state.search_query.pop();
+                                state.dirty = true;
+                            } else if let Some(txt) = ke.text.as_deref() {
+                                for c in txt.chars().filter(|c| !c.is_control()) {
+                                    if state.search_query.len() < 28 {
+                                        state.search_query.push(c);
+                                    }
+                                }
+                                state.dirty = true;
+                            }
                         }
                     }
                 }
@@ -1691,8 +1785,25 @@ mod manager_tests {
             view_gallery: false,
             gallery_filter: crate::gallery::GalleryFilter::All,
             gallery_hits: None,
-            sdk_banner_title: "Android SDK System Images (API 30-35)".to_string(),
-            sdk_banner_sub: "Terpasang · x86_64 · Dukungan Snapshot Cepat · ADB Auto-Register".to_string(),
+            sdk_banner_title: "Android SDK Terdeteksi · 1 System Image · 1 AVD".to_string(),
+            sdk_banner_sub: "WHPX(10.0.26300) · ADB Siap".to_string(),
+            search_query: String::new(),
+            search_focused: false,
+            sdk_images: vec![crate::avd_backend::SdkImageInfo {
+                api_dir: "android-37.0".to_string(),
+                tag: "google_apis_playstore".to_string(),
+                abi: "x86_64".to_string(),
+                path: std::path::PathBuf::from("sdk"),
+            }],
+            sdk_avds: vec![crate::avd_backend::AvdInfo {
+                name: "Medium_Phone_API_37.0".to_string(),
+                api_level: 36,
+                width: 1080,
+                height: 2400,
+                ram_mb: 4096,
+                abi: "x86_64".to_string(),
+                has_play_store: true,
+            }],
         };
         draw_manager_frame(&mut app);
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1714,6 +1825,18 @@ mod manager_tests {
             .join("exact-manager-atur.png");
         if let Some(fb) = app.composed.as_ref() {
             let _ = fb.write_png(&out2);
+        }
+
+        // Also capture the SDK Manager modal
+        app.modal = ActiveModal::SdkManager;
+        draw_manager_frame(&mut app);
+        let out3 = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("exact-manager-sdk.png");
+        if let Some(fb) = app.composed.as_ref() {
+            let _ = fb.write_png(&out3);
         }
     }
 }

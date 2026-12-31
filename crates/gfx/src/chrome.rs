@@ -1224,7 +1224,7 @@ pub struct InspectorLog<'a> {
     pub message: &'a str,
 }
 
-/// Interactive control button rects inside the `Kontrol` tab of `Inspektor Developer`.
+/// Interactive control values inside the `Kontrol` tab of `Inspektor Developer`.
 #[derive(Debug, Clone, Copy)]
 pub struct InspectorControlValues<'a> {
     pub theme_label: &'a str,
@@ -1232,15 +1232,18 @@ pub struct InspectorControlValues<'a> {
     pub network_label: &'a str,
     pub gps_label: &'a str,
     pub anim_label: &'a str,
+    pub always_on_top: bool,
+    pub recording: bool,
 }
 
 /// Draw clickable pill buttons inside the `Kontrol` tab of `Inspektor Developer`.
-/// Returns 7 button rects: `[Theme, BatMinus, BatPlus, Network, Gps, Anim, Rotate]`.
+/// Returns 11 rects:
+/// `[Theme, BatMinus, BatPlus, Network, Gps, Anim, Rotate, CleanBar, PinTop, PushNotif, Snapshot]`.
 pub fn draw_inspector_controls_interactive(
     fb: &mut Framebuffer,
     panel_x: f32,
     vals: &InspectorControlValues<'_>,
-) -> [ChromeRect; 7] {
+) -> [ChromeRect; 11] {
     let bg = 0xFFEE_F5F0;
     let border = 0xFFD5_E2DA;
     let ink = 0xFF14_231B;
@@ -1249,48 +1252,73 @@ pub fn draw_inspector_controls_interactive(
     let card_x = panel_x + 16.0;
     let card_w = DEV_INSPECTOR_W - 32.0;
     let card_y = 98.0;
-    fb.fill_rect(panel_x + 1.0, 94.0, panel_x + DEV_INSPECTOR_W, 380.0, bg);
-    fb.fill_round_rect(card_x, card_y, card_w, 266.0, 12.0, 0xFFFF_FFFF);
-    fb.stroke_round_rect(card_x, card_y, card_w, 266.0, 12.0, 0.9, border);
+    fb.fill_rect(panel_x + 1.0, 94.0, panel_x + DEV_INSPECTOR_W, 470.0, bg);
+    fb.fill_round_rect(card_x, card_y, card_w, 354.0, 12.0, 0xFFFF_FFFF);
+    fb.stroke_round_rect(card_x, card_y, card_w, 354.0, 12.0, 0.9, border);
 
-    let pill = |fb: &mut Framebuffer, x: f32, y: f32, w: f32, lbl: &str, solid: bool| {
-        let r = ChromeRect { x, y, w, h: 24.0 };
-        if solid {
-            fb.fill_round_rect(r.x, r.y, r.w, r.h, 12.0, forest);
-        } else {
-            fb.fill_round_rect(r.x, r.y, r.w, r.h, 12.0, 0xFFE8_F1EB);
-            fb.stroke_round_rect(r.x, r.y, r.w, r.h, 12.0, 0.9, border);
+    let pill = |fb: &mut Framebuffer, x: f32, y: f32, w: f32, lbl: &str, fill: u32, fg: u32, draw_bd: bool| {
+        let r = ChromeRect { x, y, w, h: 25.0 };
+        fb.fill_round_rect(r.x, r.y, r.w, r.h, 12.5, fill);
+        if draw_bd {
+            fb.stroke_round_rect(r.x, r.y, r.w, r.h, 12.5, 0.9, border);
         }
-        let tw = fb.measure_text(lbl, 10.0);
-        fb.draw_text(lbl, r.center_x() - tw * 0.5, r.center_y() + 3.4, 10.0, if solid { 0xFFFF_FFFF } else { ink });
+        let tw = fb.measure_text(lbl, 9.8);
+        fb.draw_text(lbl, r.center_x() - tw * 0.5, r.center_y() + 3.4, 9.8, fg);
         r
     };
 
-    let row_y = |i: usize| card_y + 16.0 + i as f32 * 40.0;
-    let bx = card_x + 114.0;
-    let bw = card_w - 126.0;
+    let row_y = |i: usize| card_y + 14.0 + i as f32 * 38.0;
+    let bx = card_x + 106.0;
+    let bw = card_w - 118.0;
 
-    fb.draw_text("Tema Guest", card_x + 12.0, row_y(0) + 16.0, 10.5, muted);
-    let r_theme = pill(fb, bx, row_y(0), bw, vals.theme_label, false);
+    fb.draw_text("Tema Guest", card_x + 12.0, row_y(0) + 16.0, 10.2, muted);
+    let r_theme = pill(fb, bx, row_y(0), bw, vals.theme_label, 0xFFE8_F1EB, ink, true);
 
-    fb.draw_text("Baterai", card_x + 12.0, row_y(1) + 16.0, 10.5, muted);
-    let r_bat_m = pill(fb, bx, row_y(1), 28.0, "-", false);
+    fb.draw_text("Baterai", card_x + 12.0, row_y(1) + 16.0, 10.2, muted);
+    let r_bat_m = pill(fb, bx, row_y(1), 28.0, "-", 0xFFE8_F1EB, ink, true);
     let btw = fb.measure_text(vals.battery_label, 10.0);
-    fb.draw_text(vals.battery_label, bx + 32.0 + ((bw - 64.0) - btw) * 0.5, row_y(1) + 15.5, 10.0, ink);
-    let r_bat_p = pill(fb, bx + bw - 28.0, row_y(1), 28.0, "+", false);
+    fb.draw_text(vals.battery_label, bx + 32.0 + ((bw - 64.0) - btw) * 0.5, row_y(1) + 16.0, 10.0, ink);
+    let r_bat_p = pill(fb, bx + bw - 28.0, row_y(1), 28.0, "+", 0xFFE8_F1EB, ink, true);
 
-    fb.draw_text("Jaringan", card_x + 12.0, row_y(2) + 16.0, 10.5, muted);
-    let r_net = pill(fb, bx, row_y(2), bw, vals.network_label, false);
+    fb.draw_text("Jaringan", card_x + 12.0, row_y(2) + 16.0, 10.2, muted);
+    let r_net = pill(fb, bx, row_y(2), bw, vals.network_label, 0xFFE8_F1EB, ink, true);
 
-    fb.draw_text("Lokasi GPS", card_x + 12.0, row_y(3) + 16.0, 10.5, muted);
-    let r_gps = pill(fb, bx, row_y(3), bw, vals.gps_label, false);
+    fb.draw_text("Lokasi GPS", card_x + 12.0, row_y(3) + 16.0, 10.2, muted);
+    let r_gps = pill(fb, bx, row_y(3), bw, vals.gps_label, 0xFFE8_F1EB, ink, true);
 
-    fb.draw_text("Animasi", card_x + 12.0, row_y(4) + 16.0, 10.5, muted);
-    let r_anim = pill(fb, bx, row_y(4), bw, vals.anim_label, false);
+    fb.draw_text("Animasi", card_x + 12.0, row_y(4) + 16.0, 10.2, muted);
+    let r_anim = pill(fb, bx, row_y(4), bw, vals.anim_label, 0xFFE8_F1EB, ink, true);
 
-    let r_rot = pill(fb, card_x + 12.0, row_y(5) + 4.0, card_w - 24.0, "Rotasi Layar", true);
+    fb.fill_rect(card_x + 12.0, row_y(5) - 6.0, card_x + card_w - 12.0, row_y(5) - 5.0, 0xFFEB_F1ED);
 
-    [r_theme, r_bat_m, r_bat_p, r_net, r_gps, r_anim, r_rot]
+    let hw = (card_w - 32.0) * 0.5;
+    let r_clean = pill(fb, card_x + 12.0, row_y(5) + 4.0, hw, "Status 09:41", 0xFFE8_F1EB, ink, true);
+    let r_pin = pill(
+        fb,
+        card_x + 20.0 + hw,
+        row_y(5) + 4.0,
+        hw,
+        if vals.always_on_top { "Pinned" } else { "Pin di Atas" },
+        if vals.always_on_top { forest } else { 0xFFE8_F1EB },
+        if vals.always_on_top { 0xFFFF_FFFF } else { ink },
+        !vals.always_on_top,
+    );
+
+    let r_notif = pill(fb, card_x + 12.0, row_y(6) + 6.0, hw, "Kirim Notif", 0xFFE8_F1EB, ink, true);
+    let r_snap = pill(fb, card_x + 20.0 + hw, row_y(6) + 6.0, hw, "Snapshot", 0xFFE8_F1EB, ink, true);
+
+    let r_rot = pill(
+        fb,
+        card_x + 12.0,
+        row_y(7) + 10.0,
+        card_w - 24.0,
+        if vals.recording { "Rotasi Layar (Rekam Aktif)" } else { "Rotasi Layar" },
+        forest,
+        0xFFFF_FFFF,
+        false,
+    );
+
+    [r_theme, r_bat_m, r_bat_p, r_net, r_gps, r_anim, r_rot, r_clean, r_pin, r_notif, r_snap]
 }
 
 /// Return the filter pill rect (`panel_x + 16, 94, 92, 22`) for `Logcat` level cycling.

@@ -3279,7 +3279,7 @@ impl<W: Write> DeviceSession<W> {
         // between the status bar and the grid. Android 13 sage theme
         // uses Reference Image 2's clean date + weather block.
         let date_str = clock.short_date();
-        if skin.api == 33 {
+        if skin.api == 33 || skin.api == 36 {
             fb.draw_text(&date_str, 24.0, 62.0, 21.5, 0xFFFF_FFFF);
             fb.fill_circle(30.0, 81.0, 4.6, 0xE6FF_FFFF);
             let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
@@ -3302,7 +3302,7 @@ impl<W: Write> DeviceSession<W> {
             let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
             fb.draw_text(&wx, 38.0, 80.0, 13.0, fg_muted);
         }
-        if wf >= 380.0 && skin.api != 33 {
+        if wf >= 380.0 && skin.api != 33 && skin.api != 36 {
             let api_tag = format!("{} · API {}", self.device_name, self.api_level);
             let atw = fb.measure_text(&api_tag, 10.5);
             fb.fill_round_rect_alpha(wf - atw - 30.0, 44.0, atw + 18.0, 22.0, 11.0, glass_bg);
@@ -3380,7 +3380,7 @@ impl<W: Write> DeviceSession<W> {
                 let Some((sx, iy)) = layout.dock_slot_center(slot as u32) else {
                     continue;
                 };
-                if skin.api == 33 {
+                if skin.api == 33 || skin.api == 36 {
                     draw_sage_dock_icon(fb, sx, iy + 6.0, 22.0, builtin.kind, builtin.label);
                 } else {
                     draw_builtin_icon(
