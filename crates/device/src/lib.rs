@@ -79,6 +79,82 @@ impl DeviceProfile {
             DeviceProfile::Tablet => (800, 1280, 240, 8192),
         }
     }
+
+    /// Physical chrome geometry for this profile, in logical pixels at
+    /// the profile's native width. The presenter scales these with the
+    /// on-screen size instead of using one flat bezel for every device.
+    pub fn chrome_geometry(self) -> ChromeGeometry {
+        match self {
+            DeviceProfile::Phone => ChromeGeometry {
+                bezel_thickness: 9.0,
+                corner_radius: 20.0,
+                punch_hole: Some(PunchHole {
+                    center_y: 14.0,
+                    radius: 4.5,
+                }),
+                home_columns: 4,
+                status_bar_height: 28.0,
+            },
+            DeviceProfile::Phablet => ChromeGeometry {
+                bezel_thickness: 10.0,
+                corner_radius: 23.0,
+                punch_hole: Some(PunchHole {
+                    center_y: 14.0,
+                    radius: 5.0,
+                }),
+                home_columns: 5,
+                status_bar_height: 28.0,
+            },
+            // Tablets have no centered punch-hole camera; the bezel is
+            // a little sturdier and the home grid wider.
+            DeviceProfile::Tablet => ChromeGeometry {
+                bezel_thickness: 12.0,
+                corner_radius: 24.0,
+                punch_hole: None,
+                home_columns: 7,
+                status_bar_height: 28.0,
+            },
+        }
+    }
+}
+
+/// One front-camera cutout, centered horizontally on the screen.
+/// Exactly one layer (host chrome or guest status bar) draws it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PunchHole {
+    /// Distance from the screen's top edge to the lens center.
+    pub center_y: f32,
+    pub radius: f32,
+}
+
+/// Bezel / cutout / home-grid geometry for a device profile.
+/// Values are logical pixels at native width; use
+/// [`ChromeGeometry::scaled`] for a resized on-screen device.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChromeGeometry {
+    pub bezel_thickness: f32,
+    pub corner_radius: f32,
+    pub punch_hole: Option<PunchHole>,
+    pub home_columns: u32,
+    pub status_bar_height: f32,
+}
+
+impl ChromeGeometry {
+    /// Scale the geometry by `factor` (on-screen width / native width),
+    /// keeping the bezel slim and the cutout visible at small sizes.
+    pub fn scaled(self, factor: f32) -> Self {
+        let f = factor.clamp(0.25, 3.0);
+        Self {
+            bezel_thickness: (self.bezel_thickness * f).clamp(5.0, 14.0),
+            corner_radius: (self.corner_radius * f).clamp(10.0, 36.0),
+            punch_hole: self.punch_hole.map(|hole| PunchHole {
+                center_y: (hole.center_y * f).clamp(9.0, 20.0),
+                radius: (hole.radius * f).clamp(3.0, 7.0),
+            }),
+            home_columns: self.home_columns,
+            status_bar_height: self.status_bar_height,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,5 +457,36 @@ mod tests {
         assert_eq!((tab.width, tab.height, tab.dpi), (800, 1280, 240));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chrome_geometry_is_proportional_per_profile() {
+        let phone = DeviceProfile::Phone.chrome_geometry();
+        let phablet = DeviceProfile::Phablet.chrome_geometry();
+        let tablet = DeviceProfile::Tablet.chrome_geometry();
+
+        // Dense home grids, never the old sparse 3 columns.
+        assert_eq!(phone.home_columns, 4);
+        assert_eq!(phablet.home_columns, 5);
+        assert_eq!(tablet.home_columns, 7);
+
+        // Slim bezels that grow with the device, not one flat slab.
+        assert!(phone.bezel_thickness < phablet.bezel_thickness);
+        assert!(phablet.bezel_thickness < tablet.bezel_thickness);
+        assert!(tablet.bezel_thickness <= 12.0);
+
+        // Phones have exactly one centered punch-hole; tablets none.
+        assert!(phone.punch_hole.is_some());
+        assert!(phablet.punch_hole.is_some());
+        assert_eq!(tablet.punch_hole, None);
+
+        // Scaling keeps the bezel/cutout in a sane range at any zoom.
+        let small = phablet.scaled(0.5);
+        assert!(small.bezel_thickness >= 5.0 && small.bezel_thickness < phablet.bezel_thickness);
+        assert!(small.punch_hole.unwrap().radius >= 3.0);
+        let huge = phablet.scaled(10.0);
+        assert!(huge.bezel_thickness <= 14.0);
+        assert!(huge.punch_hole.unwrap().radius <= 7.0);
+        assert_eq!(huge.home_columns, phablet.home_columns);
     }
 }

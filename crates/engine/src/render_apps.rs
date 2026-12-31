@@ -10,7 +10,7 @@ use crate::timeutil::LocalClock;
 use crate::{InstalledApp, SystemScreen};
 use gfx::Framebuffer;
 
-pub const STATUS_BAR_H: f32 = 24.0;
+pub const STATUS_BAR_H: f32 = gfx::chrome::STATUS_BAR_H;
 pub const NAV_BAR_H: f32 = 32.0;
 
 pub fn palette(dark: bool) -> (u32, u32, u32, u32, u32, u32) {
@@ -35,20 +35,24 @@ pub fn palette(dark: bool) -> (u32, u32, u32, u32, u32, u32) {
     }
 }
 
+/// Draw the guest status bar via `gfx::chrome::draw_status_bar` (the
+/// single tidy implementation: clock, network, battery on one line).
+///
+/// `draw_cutout` decides who owns the punch-hole camera: pass `false`
+/// when the host chrome draws it (bezel shown) so exactly one camera
+/// is visible, `true` when the guest owns it (bezel off / headless).
+/// Non-overlay bars (inside system apps) keep the dark strip behind
+/// the content; overlay bars sit directly on the wallpaper.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_status_bar_ex(
     fb: &mut Framebuffer,
     w: f32,
     overlay_on_wallpaper: bool,
     dark: bool,
-    device_name: &str,
+    draw_cutout: bool,
     sensors: &SensorState,
     clock: &LocalClock,
 ) {
-    let fg = if overlay_on_wallpaper && !dark {
-        0xFF0F172A
-    } else {
-        0xFFFFFFFF
-    };
     if !overlay_on_wallpaper {
         fb.fill_rect(0.0, 0.0, w, STATUS_BAR_H, 0xFF14161D);
     }
@@ -56,68 +60,37 @@ pub fn draw_status_bar_ex(
         .override_time
         .clone()
         .unwrap_or_else(|| clock.hh_mm());
-    fb.draw_text(&time_str, 16.0, 16.0, 12.0, fg);
+    // Wi-Fi shows as signal bars; other modes as their label. The
+    // non-overlay strip is always dark, so its backdrop is dark even
+    // in the light theme.
+    let network_label = match sensors.network {
+        NetworkMode::Wifi => None,
+        NetworkMode::Offline => Some("Off"),
+        other => Some(other.as_str()),
+    };
+    gfx::chrome::draw_status_bar(
+        fb,
+        w,
+        &gfx::chrome::StatusBarState {
+            time: &time_str,
+            network_label,
+            battery_pct: sensors.battery_pct,
+            charging: sensors.battery_charging,
+            dark_backdrop: dark || !overlay_on_wallpaper,
+            draw_cutout,
+        },
+    );
 
-    // Status indicators near clock (DND / Low Power)
-    let mut lx = 54.0;
+    // Status indicators next to the clock (DND / low power), in the
+    // same foreground the status bar just used.
+    let fg = gfx::chrome::status_bar_foreground(dark || !overlay_on_wallpaper);
+    let mut lx = 64.0;
     if sensors.dnd {
-        draw_moon_icon(fb, lx, 12.0, fg);
+        draw_moon_icon(fb, lx, STATUS_BAR_H * 0.5, fg);
         lx += 16.0;
     }
     if sensors.low_power {
-        draw_bolt_icon(fb, lx, 12.0, 0xFFF59E0B);
-    }
-
-    // Device-accurate cutout: Pixel Tablet has no punch-hole.
-    if !device_name.contains("Tablet") {
-        let r = if device_name.contains("9 Pro") {
-            6.8
-        } else {
-            6.2
-        };
-        fb.fill_circle(w * 0.5, 12.0, r, 0xFF090B0E);
-        fb.stroke_circle(w * 0.5, 12.0, r, 0.9, 0x44FFFFFF);
-        fb.fill_circle(w * 0.5 + 1.5, 11.0, 2.0, 0xFF1E3A5F);
-    }
-
-    // Network label/bars
-    match sensors.network {
-        NetworkMode::Offline => {
-            draw_plane_icon(fb, w - 58.0, 12.0, fg);
-        }
-        NetworkMode::Wifi => {
-            for i in 0..4 {
-                let bh = 4.0 + i as f32 * 2.5;
-                let bx = w - 62.0 + i as f32 * 4.8;
-                fb.fill_rect(bx, 17.0 - bh, bx + 2.8, 17.0, fg);
-            }
-        }
-        other => {
-            let lbl = other.as_str();
-            let lw = fb.measure_text(lbl, 9.5);
-            fb.draw_text(lbl, w - 42.0 - lw, 15.5, 9.5, fg);
-        }
-    }
-
-    // Dynamic battery icon + charging bolt / low-power tint
-    let bat_border = if overlay_on_wallpaper && !dark {
-        0xFF475569
-    } else {
-        0xFFAAAAAA
-    };
-    let fill_col = if sensors.battery_charging {
-        0xFF22C55E
-    } else if sensors.low_power || sensors.battery_pct <= 20 {
-        0xFFF59E0B
-    } else {
-        0xFF22C55E
-    };
-    let pct_w = (18.0 * (sensors.battery_pct as f32 / 100.0)).max(2.0);
-    fb.fill_round_rect(w - 34.0, 7.0, 22.0, 10.0, 2.5, bat_border);
-    fb.fill_round_rect(w - 32.0, 9.0, pct_w, 6.0, 1.5, fill_col);
-    fb.fill_rect(w - 11.0, 10.0, w - 9.0, 14.0, bat_border);
-    if sensors.battery_charging {
-        draw_bolt_icon(fb, w - 23.0, 12.0, 0xFFFFFFFF);
+        draw_bolt_icon(fb, lx, STATUS_BAR_H * 0.5, 0xFFF59E0B);
     }
 }
 

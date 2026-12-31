@@ -395,49 +395,13 @@ fn cmd_boot(args: &[String]) -> CmdResult<()> {
     run_window(session, instance_dir, opts.use_gpu).map_err(MainError::Failure)
 }
 
-const TOOLBAR_H: u32 = 42;
-const BEZEL_PAD: u32 = 16;
-const BEZEL_OUTER_MARGIN: u32 = 14;
-
-struct SimulatorLayout {
-    win_w: u32,
-    win_h: u32,
-    screen_x: u32,
-    screen_y: u32,
-    screen_w: u32,
-    screen_h: u32,
-    toolbar_btns: [(&'static str, f32, f32); 6],
-}
-
-#[allow(dead_code)]
-fn compute_layout(screen_w: u32, screen_h: u32, show_bezel: bool) -> SimulatorLayout {
-    let pad = if show_bezel {
-        BEZEL_PAD + BEZEL_OUTER_MARGIN
-    } else {
-        0
-    };
-    let win_w = screen_w + pad * 2;
-    let win_h = TOOLBAR_H + screen_h + pad * 2;
-    let labels = ["Home", "Rot", "Zoom", "Theme", "Bezel", "Shot"];
-    let btn_w = 46.0f32;
-    let gap = 5.0f32;
-    let total = labels.len() as f32 * btn_w + (labels.len() as f32 - 1.0) * gap;
-    let mut x = (win_w as f32 - total - 10.0).max(120.0);
-    let mut toolbar_btns = [("Home", 0.0, 0.0); 6];
-    for (i, label) in labels.iter().enumerate() {
-        toolbar_btns[i] = (*label, x, x + btn_w);
-        x += btn_w + gap;
-    }
-    SimulatorLayout {
-        win_w,
-        win_h,
-        screen_x: pad,
-        screen_y: TOOLBAR_H + pad,
-        screen_w,
-        screen_h,
-        toolbar_btns,
-    }
-}
+/// Toolbar zones left of the icon-button cluster: the device title
+/// opens the device/SDK picker, the plain "Tools" label opens the
+/// tools menu. Everything else in the strip is the icon cluster drawn
+/// by `gfx::chrome::draw_toolbar` — one slim layer, no text pills.
+const PICKER_ZONE_W: f64 = 118.0;
+const TOOLS_ZONE_X: f32 = 118.0;
+const TOOLS_ZONE_W: f64 = 60.0;
 
 const DEVICE_PRESETS: [(&str, u32, u32, f32); 3] = [
     ("Pixel 7", 412, 915, 0.72),
@@ -446,7 +410,7 @@ const DEVICE_PRESETS: [(&str, u32, u32, f32); 3] = [
 ];
 const SDK_PRESETS: [(u32, &str); 3] = [(33, "Android 13"), (34, "Android 14"), (35, "Android 15")];
 const PICKER_X: f32 = 10.0;
-const PICKER_Y: f32 = 44.0;
+const PICKER_Y: f32 = gfx::chrome::TOOLBAR_H + 6.0;
 const PICKER_W: f32 = 224.0;
 const PICKER_ROW_H: f32 = 28.0;
 const TOOLS_X: f32 = 176.0;
@@ -470,6 +434,31 @@ const TOOLS_ITEMS: [&str; 15] = [
     "Reduce Motion: Toggle",
 ];
 
+/// Window geometry: the single-layer `gfx::chrome` layout (one 36px
+/// toolbar, proportional bezel, one punch-hole) plus the guest size
+/// it was computed for. Drawing and hit-testing share this value.
+struct SimulatorLayout {
+    chrome: gfx::chrome::ChromeLayout,
+    dev_w: u32,
+}
+
+impl SimulatorLayout {
+    fn win_w(&self) -> u32 {
+        self.chrome.win_w.round() as u32
+    }
+
+    fn win_h(&self) -> u32 {
+        self.chrome.win_h.round() as u32
+    }
+
+    /// True when the host chrome draws the punch-hole camera, so the
+    /// guest status bar must not draw its own (exactly one camera).
+    /// Tablets have no centered cutout even in portrait.
+    fn host_draws_cutout(&self) -> bool {
+        self.chrome.punch_hole.is_some() && self.dev_w < 600
+    }
+}
+
 fn compute_layout_fit(
     win_w: u32,
     win_h: u32,
@@ -477,54 +466,93 @@ fn compute_layout_fit(
     dev_h: u32,
     show_bezel: bool,
 ) -> SimulatorLayout {
-    let pad = if show_bezel {
-        BEZEL_PAD + BEZEL_OUTER_MARGIN
-    } else {
-        0
-    };
-    let avail_w = (win_w as f32 - pad as f32 * 2.0).max(120.0);
-    let avail_h = (win_h as f32 - TOOLBAR_H as f32 - pad as f32 * 2.0).max(160.0);
-    let aspect = dev_w as f32 / dev_h.max(1) as f32;
-    let (screen_w, screen_h) = if avail_w / avail_h > aspect {
-        let sh = avail_h;
-        (sh * aspect, sh)
-    } else {
-        let sw = avail_w;
-        (sw, sw / aspect)
-    };
-    let screen_x = (win_w as f32 - screen_w) * 0.5;
-    let screen_y = TOOLBAR_H as f32 + (win_h as f32 - TOOLBAR_H as f32 - screen_h) * 0.5;
-
-    let labels = ["Home", "Rot", "Zoom", "Theme", "Bezel", "Shot"];
-    let btn_w = 38.0f32;
-    let gap = 3.0f32;
-    let total = labels.len() as f32 * btn_w + (labels.len() as f32 - 1.0) * gap;
-    let mut x = (win_w as f32 - total - 8.0).max(165.0);
-    let mut toolbar_btns = [("Home", 0.0, 0.0); 6];
-    for (i, label) in labels.iter().enumerate() {
-        toolbar_btns[i] = (*label, x, x + btn_w);
-        x += btn_w + gap;
-    }
     SimulatorLayout {
-        win_w,
-        win_h,
-        screen_x: screen_x.round() as u32,
-        screen_y: screen_y.round() as u32,
-        screen_w: screen_w.round().max(1.0) as u32,
-        screen_h: screen_h.round().max(1.0) as u32,
-        toolbar_btns,
+        chrome: gfx::chrome::ChromeLayout::compute(
+            win_w as f32,
+            win_h as f32,
+            dev_w as f32,
+            dev_h as f32,
+            show_bezel,
+        ),
+        dev_w,
     }
 }
 
 fn default_window_for_device(dev_w: u32, dev_h: u32, zoom: f32, show_bezel: bool) -> (u32, u32) {
-    let pad = if show_bezel {
-        BEZEL_PAD + BEZEL_OUTER_MARGIN
-    } else {
-        0
+    let (w, h) =
+        gfx::chrome::ChromeLayout::window_size_for(dev_w as f32, dev_h as f32, zoom, show_bezel);
+    (w.ceil() as u32, h.ceil() as u32)
+}
+
+fn chrome_theme(theme: desktop::DesktopTheme) -> gfx::chrome::ChromeTheme {
+    match theme {
+        desktop::DesktopTheme::Dark => gfx::chrome::ChromeTheme::Dark,
+        desktop::DesktopTheme::Light => gfx::chrome::ChromeTheme::Light,
+    }
+}
+
+/// Chrome layout shrunk around the device center for the rotation
+/// animation (bezel, screen, radii, and punch-hole scale together).
+fn scaled_chrome_layout(
+    layout: &gfx::chrome::ChromeLayout,
+    anim: f32,
+) -> gfx::chrome::ChromeLayout {
+    let anim = anim.clamp(0.85, 1.0);
+    if (anim - 1.0).abs() < f32::EPSILON {
+        return *layout;
+    }
+    let (cx, cy) = (layout.bezel.center_x(), layout.bezel.center_y());
+    let scale_rect = |r: gfx::chrome::ChromeRect| gfx::chrome::ChromeRect {
+        x: cx + (r.x - cx) * anim,
+        y: cy + (r.y - cy) * anim,
+        w: r.w * anim,
+        h: r.h * anim,
     };
-    let sw = ((dev_w as f32) * zoom).round().max(200.0) as u32;
-    let sh = ((dev_h as f32) * zoom).round().max(240.0) as u32;
-    ((sw + pad * 2).max(400), TOOLBAR_H + sh + pad * 2)
+    gfx::chrome::ChromeLayout {
+        bezel: scale_rect(layout.bezel),
+        screen: scale_rect(layout.screen),
+        bezel_thickness: layout.bezel_thickness * anim,
+        screen_radius: layout.screen_radius * anim,
+        bezel_radius: layout.bezel_radius * anim,
+        punch_hole: layout
+            .punch_hole
+            .map(|(px, py, r)| (cx + (px - cx) * anim, cy + (py - cy) * anim, r * anim)),
+        ..*layout
+    }
+}
+
+/// Map a physical cursor position into logical window coordinates.
+fn window_point(
+    cursor: (f64, f64),
+    inner_w: u32,
+    inner_h: u32,
+    layout: &SimulatorLayout,
+) -> (f64, f64) {
+    (
+        cursor.0 * layout.chrome.win_w as f64 / inner_w.max(1) as f64,
+        cursor.1 * layout.chrome.win_h as f64 / inner_h.max(1) as f64,
+    )
+}
+
+/// Map a logical window point into guest coordinates, clamped to the
+/// guest screen so a live drag that leaves the screen still reports
+/// the nearest edge position instead of dropping the stream.
+fn guest_point(layout: &SimulatorLayout, wx: f64, wy: f64, dev_w: u32, dev_h: u32) -> (f32, f32) {
+    let screen = layout.chrome.screen;
+    let gx = (wx - screen.x as f64) * dev_w as f64 / screen.w.max(1.0) as f64;
+    let gy = (wy - screen.y as f64) * dev_h as f64 / screen.h.max(1.0) as f64;
+    (
+        gx.clamp(0.0, dev_w as f64) as f32,
+        gy.clamp(0.0, dev_h as f64) as f32,
+    )
+}
+
+/// Presses that belong to shell gestures (edge back, shade pull-down,
+/// bottom home/recents, Alt-pinch) rather than the foreground app's
+/// live touch stream. Everywhere else the presenter streams
+/// down/move/up to the app as the pointer moves.
+fn starts_shell_gesture(x: f32, y: f32, w: f32, h: f32, alt: bool) -> bool {
+    alt || x < 28.0 || x > w - 28.0 || y < 48.0 || y > h - 48.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,170 +563,77 @@ fn compose_simulator_frame(
     device_name: &str,
     api_level: u32,
     show_bezel: bool,
-    dark_mode: bool,
     picker_open: bool,
     tools_open: bool,
     desktop_theme: desktop::DesktopTheme,
+    hover: Option<gfx::chrome::ToolbarAction>,
     drop_active: bool,
     anim_scale: f32,
 ) {
-    let colors = desktop_theme.colors();
+    let theme = chrome_theme(desktop_theme);
+    let palette = theme.palette();
     let scale = screen.scale;
-    let pw = ((layout.win_w as f32) * scale).round().max(1.0) as u32;
-    let ph = ((layout.win_h as f32) * scale).round().max(1.0) as u32;
+    let pw = (layout.chrome.win_w * scale).round().max(1.0) as u32;
+    let ph = (layout.chrome.win_h * scale).round().max(1.0) as u32;
     let out = match out_slot {
         Some(fb) if fb.width == pw && fb.height == ph && (fb.scale - scale).abs() < 0.001 => fb,
         slot => slot.insert(gfx::Framebuffer::new_hidpi(
-            layout.win_w,
-            layout.win_h,
+            layout.win_w(),
+            layout.win_h(),
             scale,
-            colors.desk,
+            palette.desk_top,
         )),
     };
 
-    desktop::paint_desktop(out, desktop_theme);
-    desktop::draw_toolbar_background(out, desktop_theme, layout.win_w as f32, TOOLBAR_H as f32);
-
-    // Clickable Device & SDK picker pill (Xcode Simulator style)
-    let title = format!("{device_name} · API {api_level} v");
-    let pill_w = (out.measure_text(&title, 10.5) + 22.0).min(162.0);
-    let pill_bg = if picker_open {
-        colors.accent
-    } else {
-        colors.button
-    };
-    out.fill_round_rect(8.0, 8.0, pill_w, 26.0, 13.0, pill_bg);
-    out.stroke_round_rect(
-        8.0,
-        8.0,
-        pill_w,
-        26.0,
-        13.0,
-        0.8,
-        if picker_open { 0x66FFFFFF } else { 0x26FFFFFF },
-    );
-    out.draw_text(
-        &title,
-        18.0,
-        25.0,
-        10.5,
-        if picker_open {
-            colors.accent_text
-        } else {
-            colors.text_primary
-        },
-    );
-
-    // Compact Xcode-style Tools / Features dropdown pill
-    let tx = (8.0 + pill_w + 6.0)
-        .min(layout.win_w as f32 - 290.0)
-        .max(118.0);
-    if tx + 52.0 < layout.toolbar_btns[0].1 {
-        let tbg = if tools_open {
-            0xFF0D9488
-        } else {
-            colors.button
-        };
-        out.fill_round_rect(tx, 9.0, 50.0, 24.0, 12.0, tbg);
-        out.stroke_round_rect(tx, 9.0, 50.0, 24.0, 12.0, 0.8, 0x26FFFFFF);
-        out.draw_text(
-            "Tools",
-            tx + 10.0,
-            24.5,
-            10.0,
-            if tools_open {
-                0xFFFFFFFF
-            } else {
-                colors.text_primary
-            },
-        );
-    }
-
-    for (label, x0, x1) in layout.toolbar_btns {
-        let active = (label == "Bezel" && show_bezel) || (label == "Theme" && !dark_mode);
-        let bg = if active {
-            colors.button_active
-        } else {
-            colors.button
-        };
-        out.fill_round_rect(x0, 9.0, x1 - x0, 24.0, 12.0, bg);
-        out.stroke_round_rect(
-            x0,
-            9.0,
-            x1 - x0,
-            24.0,
-            12.0,
-            0.8,
-            if active { 0x66FFFFFF } else { 0x22FFFFFF },
-        );
-        let tw = out.measure_text(label, 10.0);
-        out.draw_text(
-            label,
-            x0 + (x1 - x0 - tw) * 0.5,
-            24.5,
-            10.0,
-            if active {
-                colors.accent_text
-            } else {
-                colors.text_primary
-            },
-        );
-    }
-
-    // Rotation animation shrinks the whole device around its center.
-    let anim = anim_scale.clamp(0.85, 1.0);
-    let dev_cx = layout.screen_x as f32 + layout.screen_w as f32 * 0.5;
-    let dev_cy = layout.screen_y as f32 + layout.screen_h as f32 * 0.5;
-    let scr_w = layout.screen_w as f32 * anim;
-    let scr_h = layout.screen_h as f32 * anim;
-    let scr_x = dev_cx - scr_w * 0.5;
-    let scr_y = dev_cy - scr_h * 0.5;
+    // One chrome layer: desk gradient, one toolbar strip with the
+    // device title (picker) and icon buttons, one bezel ring, and
+    // exactly one punch-hole camera drawn by the host.
+    gfx::chrome::draw_desk(out, theme);
+    let mut active = Vec::new();
     if show_bezel {
-        let bx = scr_x - BEZEL_PAD as f32 * anim;
-        let by = scr_y - BEZEL_PAD as f32 * anim;
-        let bw = scr_w + BEZEL_PAD as f32 * 2.0 * anim;
-        let bh = scr_h + BEZEL_PAD as f32 * 2.0 * anim;
-        desktop::draw_soft_shadow(
-            out,
-            desktop::DesktopRect {
-                x: bx,
-                y: by + 6.0,
-                w: bw,
-                h: bh,
-            },
-            34.0,
-            0.55,
-        );
-        out.fill_round_rect(bx - 3.5, by + bh * 0.16, 4.5, 32.0, 2.0, 0xFF525B6B);
-        out.fill_round_rect(bx - 3.5, by + bh * 0.24, 4.5, 52.0, 2.0, 0xFF525B6B);
-        out.fill_round_rect(bx + bw - 1.0, by + bh * 0.22, 4.5, 58.0, 2.0, 0xFF525B6B);
-        out.fill_round_rect(bx, by, bw, bh, 32.0, colors.bezel_outer);
-        out.stroke_round_rect(bx, by, bw, bh, 32.0, 1.0, 0x44FFFFFF);
-        out.fill_round_rect(
-            bx + 3.0,
-            by + 3.0,
-            bw - 6.0,
-            bh - 6.0,
-            29.0,
-            colors.bezel_inner,
-        );
-        out.stroke_round_rect(
-            bx + 3.0,
-            by + 3.0,
-            bw - 6.0,
-            bh - 6.0,
-            29.0,
-            0.8,
-            0x1FFFFFFF,
-        );
-        out.blit_rounded_scaled(screen, scr_x, scr_y, scr_w, scr_h, 22.0);
-        out.stroke_round_rect(scr_x, scr_y, scr_w, scr_h, 22.0, 0.8, 0x26FFFFFF);
-        // Generic punch-hole front camera, centered near the top edge.
-        if scr_w < scr_h {
-            desktop::draw_punch_hole_camera(out, dev_cx, scr_y + 14.0 * anim, 5.0 * anim);
-        }
+        active.push(gfx::chrome::ToolbarAction::Bezel);
+    }
+    if theme == gfx::chrome::ChromeTheme::Light {
+        active.push(gfx::chrome::ToolbarAction::Theme);
+    }
+    let title = format!("{device_name} ▾");
+    gfx::chrome::draw_toolbar(out, &layout.chrome, theme, &title, &active, hover);
+    // Tools menu trigger: plain toolbar text, accent when open.
+    let tools_color = if tools_open {
+        palette.accent
     } else {
-        out.blit_rounded_scaled(screen, scr_x, scr_y, scr_w, scr_h, 0.0);
+        palette.text_secondary
+    };
+    out.draw_text(
+        "Tools",
+        TOOLS_ZONE_X,
+        gfx::chrome::TOOLBAR_H * 0.5 + 4.5,
+        12.0,
+        tools_color,
+    );
+    if tools_open {
+        let tw = out.measure_text("Tools", 12.0);
+        out.fill_rect(
+            TOOLS_ZONE_X,
+            gfx::chrome::TOOLBAR_H - 2.0,
+            TOOLS_ZONE_X + tw,
+            gfx::chrome::TOOLBAR_H,
+            palette.accent,
+        );
+    }
+
+    let scaled = scaled_chrome_layout(&layout.chrome, anim_scale);
+    gfx::chrome::draw_bezel(out, &scaled, theme);
+    out.blit_rounded_scaled(
+        screen,
+        scaled.screen.x,
+        scaled.screen.y,
+        scaled.screen.w,
+        scaled.screen.h,
+        scaled.screen_radius,
+    );
+    if layout.dev_w < 600 {
+        gfx::chrome::draw_punch_hole(out, &scaled);
     }
 
     if picker_open {
@@ -707,72 +642,60 @@ fn compose_simulator_frame(
             + 26.0
             + SDK_PRESETS.len() as f32 * PICKER_ROW_H
             + 12.0;
-        out.fill_round_rect_alpha(
-            PICKER_X + 2.0,
-            PICKER_Y + 4.0,
-            PICKER_W,
-            total_h,
-            14.0,
-            0x77000000,
+        let panel = gfx::chrome::ChromeRect {
+            x: PICKER_X,
+            y: PICKER_Y,
+            w: PICKER_W,
+            h: total_h,
+        };
+        gfx::chrome::draw_menu_panel(out, theme, panel);
+        out.draw_text(
+            "DEVICE",
+            PICKER_X + 14.0,
+            PICKER_Y + 18.0,
+            9.5,
+            palette.text_secondary,
         );
-        out.fill_round_rect_alpha(PICKER_X, PICKER_Y, PICKER_W, total_h, 14.0, colors.panel);
-        out.stroke_round_rect(PICKER_X, PICKER_Y, PICKER_W, total_h, 14.0, 1.0, 0x33FFFFFF);
-
-        let mut y = PICKER_Y + 6.0;
-        out.draw_text("DEVICE", PICKER_X + 12.0, y + 14.0, 9.5, 0xFF94A3B8);
-        y += 20.0;
+        let mut y = PICKER_Y + 26.0;
         for (name, w, h, _zoom) in DEVICE_PRESETS {
-            let selected = name == device_name;
-            if selected {
-                out.fill_round_rect(
-                    PICKER_X + 6.0,
-                    y,
-                    PICKER_W - 12.0,
-                    PICKER_ROW_H - 2.0,
-                    8.0,
-                    0xFF6366F1,
-                );
-            }
-            out.draw_text(
-                name,
-                PICKER_X + 14.0,
-                y + 17.0,
-                11.5,
-                if selected { 0xFFFFFFFF } else { 0xFFE2E8F0 },
-            );
             let dim = format!("{w}×{h}");
-            let dw = out.measure_text(&dim, 10.0);
-            out.draw_text(
+            gfx::chrome::draw_menu_row(
+                out,
+                theme,
+                gfx::chrome::ChromeRect {
+                    x: PICKER_X,
+                    y,
+                    w: PICKER_W,
+                    h: PICKER_ROW_H,
+                },
+                name,
                 &dim,
-                PICKER_X + PICKER_W - 14.0 - dw,
-                y + 17.0,
-                10.0,
-                if selected { 0xCCFFFFFF } else { 0xFF64748B },
+                name == device_name,
             );
             y += PICKER_ROW_H;
         }
-        y += 6.0;
-        out.draw_text("ANDROID SDK", PICKER_X + 12.0, y + 14.0, 9.5, 0xFF94A3B8);
-        y += 20.0;
+        out.draw_text(
+            "ANDROID SDK",
+            PICKER_X + 14.0,
+            y + 18.0,
+            9.5,
+            palette.text_secondary,
+        );
+        y += 26.0;
         for (api, rel) in SDK_PRESETS {
-            let selected = api == api_level;
-            if selected {
-                out.fill_round_rect(
-                    PICKER_X + 6.0,
+            let label = format!("API {api}");
+            gfx::chrome::draw_menu_row(
+                out,
+                theme,
+                gfx::chrome::ChromeRect {
+                    x: PICKER_X,
                     y,
-                    PICKER_W - 12.0,
-                    PICKER_ROW_H - 2.0,
-                    8.0,
-                    0xFF0D9488,
-                );
-            }
-            let lbl = format!("API {api} · {rel}");
-            out.draw_text(
-                &lbl,
-                PICKER_X + 14.0,
-                y + 17.0,
-                11.5,
-                if selected { 0xFFFFFFFF } else { 0xFFE2E8F0 },
+                    w: PICKER_W,
+                    h: PICKER_ROW_H,
+                },
+                &label,
+                rel,
+                api == api_level,
             );
             y += PICKER_ROW_H;
         }
@@ -780,20 +703,39 @@ fn compose_simulator_frame(
 
     if tools_open {
         let total_h = 26.0 + TOOLS_ITEMS.len() as f32 * TOOLS_ROW_H + 8.0;
-        let tx = TOOLS_X.min(layout.win_w as f32 - TOOLS_W - 8.0).max(8.0);
-        out.fill_round_rect_alpha(tx + 2.0, PICKER_Y + 4.0, TOOLS_W, total_h, 14.0, 0x77000000);
-        out.fill_round_rect_alpha(tx, PICKER_Y, TOOLS_W, total_h, 14.0, colors.panel);
-        out.stroke_round_rect(tx, PICKER_Y, TOOLS_W, total_h, 14.0, 1.0, 0x33FFFFFF);
+        let tx = TOOLS_X.min(layout.chrome.win_w - TOOLS_W - 8.0).max(8.0);
+        gfx::chrome::draw_menu_panel(
+            out,
+            theme,
+            gfx::chrome::ChromeRect {
+                x: tx,
+                y: PICKER_Y,
+                w: TOOLS_W,
+                h: total_h,
+            },
+        );
         out.draw_text(
             "FEATURES / I/O / DEBUG",
-            tx + 12.0,
+            tx + 14.0,
             PICKER_Y + 18.0,
             9.2,
-            0xFF94A3B8,
+            palette.text_secondary,
         );
         let mut y = PICKER_Y + 26.0;
-        for lbl in TOOLS_ITEMS {
-            out.draw_text(lbl, tx + 12.0, y + 16.0, 11.0, 0xFFE2E8F0);
+        for label in TOOLS_ITEMS {
+            gfx::chrome::draw_menu_row(
+                out,
+                theme,
+                gfx::chrome::ChromeRect {
+                    x: tx,
+                    y,
+                    w: TOOLS_W,
+                    h: TOOLS_ROW_H,
+                },
+                label,
+                "",
+                false,
+            );
             y += TOOLS_ROW_H;
         }
     }
@@ -853,6 +795,9 @@ struct BootWindowApp {
     composed_buf: Option<gfx::Framebuffer>,
     cursor: Option<(f64, f64)>,
     drag_start: Option<(f32, f32)>,
+    /// True while a live touch stream (down/move/up) is being
+    /// delivered to the foreground app for the current press.
+    live_touch: bool,
     press_at: Option<std::time::Instant>,
     modifiers: winit::keyboard::ModifiersState,
     show_bezel: bool,
@@ -976,6 +921,7 @@ fn run_window(
         composed_buf: None,
         cursor: None,
         drag_start: None,
+        live_touch: false,
         press_at: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
         show_bezel: true,
@@ -1010,7 +956,7 @@ fn run_window(
                 );
                 let attrs = winit::window::WindowBuilder::new()
                     .with_title(title)
-                    .with_inner_size(winit::dpi::LogicalSize::new(lay.win_w, lay.win_h));
+                    .with_inner_size(winit::dpi::LogicalSize::new(lay.win_w(), lay.win_h()));
                 match attrs.build(elwt) {
                     Ok(window) => {
                         let window = std::sync::Arc::new(window);
@@ -1188,23 +1134,62 @@ fn run_window(
                         }
                         WindowEvent::CursorMoved { position, .. } => {
                             state.cursor = Some((position.x, position.y));
-                            if let (Some((x0, _y0)), Some(win)) =
-                                (state.drag_start, state.window.as_ref())
-                            {
+                            if let Some(win) = state.window.as_ref() {
                                 let lay = state.layout();
                                 let inner = win.inner_size();
-                                let wx = position.x * lay.win_w as f64 / inner.width.max(1) as f64;
-                                let x1 = ((wx - lay.screen_x as f64) * state.session.width() as f64
-                                    / lay.screen_w.max(1) as f64)
-                                    as f32;
-                                let w = state.session.width() as f32;
-                                if x0 < 28.0 && x1 - x0 > 10.0 {
-                                    state.session.set_back_peek((x1 - x0) / 90.0, true);
+                                let (wx, wy) = window_point(
+                                    (position.x, position.y),
+                                    inner.width,
+                                    inner.height,
+                                    &lay,
+                                );
+                                if state.live_touch {
+                                    // Live drag: stream every move to
+                                    // the foreground app as it happens.
+                                    let (gx, gy) = guest_point(
+                                        &lay,
+                                        wx,
+                                        wy,
+                                        state.session.width(),
+                                        state.session.height(),
+                                    );
+                                    if let Err(e) = state.session.touch_move(gx, gy) {
+                                        eprintln!("touch_move failed: {e}");
+                                    }
                                     state.dirty = true;
-                                } else if x0 > w - 28.0 && x0 - x1 > 10.0 {
-                                    state.session.set_back_peek((x0 - x1) / 90.0, false);
+                                } else if let Some((x0, _y0)) = state.drag_start {
+                                    let (x1, _y1) = guest_point(
+                                        &lay,
+                                        wx,
+                                        wy,
+                                        state.session.width(),
+                                        state.session.height(),
+                                    );
+                                    let w = state.session.width() as f32;
+                                    if x0 < 28.0 && x1 - x0 > 10.0 {
+                                        state.session.set_back_peek((x1 - x0) / 90.0, true);
+                                        state.dirty = true;
+                                    } else if x0 > w - 28.0 && x0 - x1 > 10.0 {
+                                        state.session.set_back_peek((x0 - x1) / 90.0, false);
+                                        state.dirty = true;
+                                    }
+                                } else if wy < gfx::chrome::TOOLBAR_H as f64 {
+                                    // Toolbar hover highlight.
                                     state.dirty = true;
                                 }
+                            }
+                        }
+                        WindowEvent::CursorLeft { .. } => {
+                            state.cursor = None;
+                            if state.live_touch {
+                                if let Err(e) = state.session.touch_cancel() {
+                                    eprintln!("touch_cancel failed: {e}");
+                                }
+                                state.live_touch = false;
+                                state.drag_start = None;
+                                state.press_at = None;
+                                state.session.set_back_peek(0.0, false);
+                                state.dirty = true;
                             }
                         }
                         WindowEvent::MouseInput {
@@ -1217,11 +1202,11 @@ fn run_window(
                             {
                                 let lay = state.layout();
                                 let inner = win.inner_size();
-                                let wx = cx * lay.win_w as f64 / inner.width.max(1) as f64;
-                                let wy = cy * lay.win_h as f64 / inner.height.max(1) as f64;
+                                let (wx, wy) =
+                                    window_point((cx, cy), inner.width, inner.height, &lay);
 
                                 if state.tools_open {
-                                    let tx = TOOLS_X.min(lay.win_w as f32 - TOOLS_W - 8.0).max(8.0);
+                                    let tx = TOOLS_X.min(lay.chrome.win_w - TOOLS_W - 8.0).max(8.0);
                                     let ty0 = PICKER_Y + 26.0;
                                     let ty1 = ty0 + TOOLS_ITEMS.len() as f32 * TOOLS_ROW_H;
                                     if wx >= tx as f64
@@ -1334,43 +1319,41 @@ fn run_window(
                                     }
                                     state.picker_open = false;
                                     state.dirty = true;
-                                } else if wy < TOOLBAR_H as f64 {
-                                    let pill_w = 162.0f64;
-                                    let tx = (8.0 + pill_w + 6.0)
-                                        .min(lay.win_w as f64 - 290.0)
-                                        .max(118.0);
-                                    if (8.0..=168.0).contains(&wx) {
+                                } else if wy < gfx::chrome::TOOLBAR_H as f64 {
+                                    if wx < PICKER_ZONE_W {
                                         state.picker_open = true;
                                         state.tools_open = false;
-                                    } else if wx >= tx && wx <= tx + 52.0 {
+                                    } else if wx < PICKER_ZONE_W + TOOLS_ZONE_W {
                                         state.tools_open = !state.tools_open;
                                         state.picker_open = false;
-                                    } else {
-                                        for (label, x0, x1) in lay.toolbar_btns {
-                                            if wx >= x0 as f64 && wx <= x1 as f64 {
-                                                match label {
-                                                    "Home" => state.session.press_home(),
-                                                    "Rot" => state.rotate(),
-                                                    "Zoom" => state.cycle_zoom_preset(),
-                                                    "Theme" => state.toggle_theme(),
-                                                    "Bezel" => {
-                                                        state.show_bezel = !state.show_bezel;
-                                                        state.sync_window_size();
-                                                    }
-                                                    "Shot" => state.take_screenshot(),
-                                                    _ => {}
-                                                }
-                                                break;
+                                    } else if let Some(action) =
+                                        lay.chrome.toolbar_hit(wx as f32, wy as f32)
+                                    {
+                                        use gfx::chrome::ToolbarAction;
+                                        match action {
+                                            ToolbarAction::Home => state.session.press_home(),
+                                            ToolbarAction::Rotate => state.rotate(),
+                                            ToolbarAction::Zoom => state.cycle_zoom_preset(),
+                                            ToolbarAction::Theme => state.toggle_theme(),
+                                            ToolbarAction::Bezel => {
+                                                state.show_bezel = !state.show_bezel;
+                                                state.sync_window_size();
                                             }
+                                            ToolbarAction::Screenshot => state.take_screenshot(),
                                         }
                                     }
                                     state.dirty = true;
                                 } else {
-                                    // Check clickable hardware bezel buttons (Volume Up/Down left, Power right)
-                                    let bx = lay.screen_x as f64 - BEZEL_PAD as f64;
-                                    let by = lay.screen_y as f64 - BEZEL_PAD as f64;
-                                    let bw = (lay.screen_w + BEZEL_PAD * 2) as f64;
-                                    let bh = (lay.screen_h + BEZEL_PAD * 2) as f64;
+                                    // Clickable hardware buttons on the
+                                    // single bezel ring (volume left,
+                                    // power right), matching draw_bezel.
+                                    let bezel = lay.chrome.bezel;
+                                    let (bx, by, bw, bh) = (
+                                        bezel.x as f64,
+                                        bezel.y as f64,
+                                        bezel.w as f64,
+                                        bezel.h as f64,
+                                    );
                                     if state.show_bezel && wx >= bx - 10.0 && wx <= bx + 4.0 {
                                         if wy >= by + bh * 0.14 && wy <= by + bh * 0.22 {
                                             state.session.volume_up();
@@ -1386,28 +1369,50 @@ fn run_window(
                                     if state.show_bezel
                                         && wx >= bx + bw - 4.0
                                         && wx <= bx + bw + 10.0
-                                        && wy >= by + bh * 0.20
-                                        && wy <= by + bh * 0.33
+                                        && wy >= by + bh * 0.18
+                                        && wy <= by + bh * 0.30
                                     {
                                         state.session.toggle_power_lock();
                                         state.dirty = true;
                                         return;
                                     }
 
-                                    // Start tracking press inside device screen (tap vs drag/swipe gesture)
-                                    let sx = (wx - lay.screen_x as f64)
-                                        * state.session.width() as f64
-                                        / lay.screen_w.max(1) as f64;
-                                    let sy = (wy - lay.screen_y as f64)
-                                        * state.session.height() as f64
-                                        / lay.screen_h.max(1) as f64;
-                                    if sx >= 0.0
-                                        && sy >= 0.0
-                                        && sx <= state.session.width() as f64
-                                        && sy <= state.session.height() as f64
-                                    {
-                                        state.drag_start = Some((sx as f32, sy as f32));
+                                    // Press inside the guest screen:
+                                    // track it for tap/swipe/long-press
+                                    // on shell surfaces, and start a
+                                    // live touch stream when an app is
+                                    // foreground (except shell-gesture
+                                    // zones, which keep their gesture).
+                                    if lay.chrome.screen.contains(wx as f32, wy as f32) {
+                                        let (sx, sy) = guest_point(
+                                            &lay,
+                                            wx,
+                                            wy,
+                                            state.session.width(),
+                                            state.session.height(),
+                                        );
+                                        state.drag_start = Some((sx, sy));
                                         state.press_at = Some(std::time::Instant::now());
+                                        let shell_gesture = starts_shell_gesture(
+                                            sx,
+                                            sy,
+                                            state.session.width() as f32,
+                                            state.session.height() as f32,
+                                            state.modifiers.alt_key(),
+                                        );
+                                        if !shell_gesture {
+                                            match state.session.touch_down(sx, sy) {
+                                                Ok(_) => {
+                                                    state.live_touch =
+                                                        state.session.is_touch_active();
+                                                }
+                                                Err(e) => {
+                                                    eprintln!("touch_down failed: {e}");
+                                                    state.live_touch = false;
+                                                }
+                                            }
+                                        }
+                                        state.dirty = true;
                                     }
                                 }
                             }
@@ -1422,21 +1427,30 @@ fn run_window(
                             {
                                 let lay = state.layout();
                                 let inner = win.inner_size();
-                                let wx = cx * lay.win_w as f64 / inner.width.max(1) as f64;
-                                let wy = cy * lay.win_h as f64 / inner.height.max(1) as f64;
-                                let x1 = ((wx - lay.screen_x as f64) * state.session.width() as f64
-                                    / lay.screen_w.max(1) as f64)
-                                    as f32;
-                                let y1 = ((wy - lay.screen_y as f64)
-                                    * state.session.height() as f64
-                                    / lay.screen_h.max(1) as f64)
-                                    as f32;
+                                let (wx, wy) =
+                                    window_point((cx, cy), inner.width, inner.height, &lay);
+                                let (x1, y1) = guest_point(
+                                    &lay,
+                                    wx,
+                                    wy,
+                                    state.session.width(),
+                                    state.session.height(),
+                                );
                                 let dist = (x1 - x0).hypot(y1 - y0);
                                 let held_ms =
                                     state.press_at.take().map_or(0, |t| t.elapsed().as_millis());
                                 let prev_w = state.session.width();
                                 let prev_h = state.session.height();
-                                if state.modifiers.alt_key() && dist >= 10.0 {
+                                if state.live_touch {
+                                    // The app already received down +
+                                    // every move live; finish the
+                                    // stream instead of synthesizing a
+                                    // tap/swipe/long-press after it.
+                                    state.live_touch = false;
+                                    if let Err(e) = state.session.touch_up(x1, y1) {
+                                        eprintln!("touch_up failed: {e}");
+                                    }
+                                } else if state.modifiers.alt_key() && dist >= 10.0 {
                                     state.session.pinch((y0 - y1) * 0.01);
                                 } else if dist >= 28.0 {
                                     if let Err(e) = state.session.swipe(x0, y0, x1, y1) {
@@ -1663,7 +1677,6 @@ fn run_window(
                             let dev_name = state.session.device_name().to_owned();
                             let api_level = state.session.api_level();
                             let show_bezel = state.show_bezel;
-                            let dark_mode = state.session.is_dark_mode();
                             let picker_open = state.picker_open;
                             let tools_open = state.tools_open;
                             let desktop_theme = state.desktop_theme;
@@ -1680,7 +1693,7 @@ fn run_window(
                                 state.rotation_anim = None;
                             }
                             // Cap internal backing dim to keep RAM lean even when maximized.
-                            let max_dim = lay.win_w.max(lay.win_h).max(1) as f32;
+                            let max_dim = lay.chrome.win_w.max(lay.chrome.win_h).max(1.0);
                             let desired_scale = state
                                 .window
                                 .as_ref()
@@ -1688,6 +1701,19 @@ fn run_window(
                                 .unwrap_or(2.0);
                             let safe_scale = desired_scale.min(2048.0 / max_dim).max(1.0);
                             state.session.set_render_scale(safe_scale);
+                            // One punch-hole camera: when the host
+                            // bezel draws it, the guest status bar
+                            // must not draw its own.
+                            state.session.set_host_draws_cutout(lay.host_draws_cutout());
+                            let hover = match (state.cursor, state.window.as_ref()) {
+                                (Some(cursor), Some(win)) => {
+                                    let inner = win.inner_size();
+                                    let (wx, wy) =
+                                        window_point(cursor, inner.width, inner.height, &lay);
+                                    lay.chrome.toolbar_hit(wx as f32, wy as f32)
+                                }
+                                _ => None,
+                            };
                             match state.session.draw_frame() {
                                 Ok(screen_fb) => {
                                     compose_simulator_frame(
@@ -1697,10 +1723,10 @@ fn run_window(
                                         &dev_name,
                                         api_level,
                                         show_bezel,
-                                        dark_mode,
                                         picker_open,
                                         tools_open,
                                         desktop_theme,
+                                        hover,
                                         drop_active,
                                         anim_scale,
                                     );
@@ -2276,14 +2302,167 @@ mod chrome_shot {
             "Nyawit Phone",
             35,
             true,
-            true,
             false,
             false,
             super::desktop::DesktopTheme::Dark,
+            None,
             false,
             1.0,
         );
         let fb = out.expect("composed frame");
         std::fs::write(&path, fb.encode_png().expect("png")).expect("write shot");
+    }
+}
+
+#[cfg(test)]
+mod chrome_integration_tests {
+    use super::*;
+
+    #[test]
+    fn layout_is_one_slim_chrome_layer() {
+        let (win_w, win_h) = default_window_for_device(412, 915, 0.72, true);
+        let layout = compute_layout_fit(win_w, win_h, 412, 915, true);
+        // One 36px toolbar strip, slim proportional bezel (not the
+        // old 16px pad plus inner ring), screen inside the bezel.
+        assert_eq!(layout.chrome.toolbar.h, gfx::chrome::TOOLBAR_H);
+        assert!(layout.chrome.bezel_thickness >= 6.0);
+        assert!(layout.chrome.bezel_thickness <= 12.0);
+        assert!(layout.chrome.screen.x > layout.chrome.bezel.x);
+        assert!(layout.chrome.bezel.y >= gfx::chrome::TOOLBAR_H);
+        // Exactly one host punch-hole on a portrait phone.
+        assert!(layout.chrome.punch_hole.is_some());
+        assert!(layout.host_draws_cutout());
+    }
+
+    #[test]
+    fn bezel_off_and_tablet_have_no_host_camera() {
+        let bare = compute_layout_fit(460, 820, 412, 915, false);
+        assert_eq!(bare.chrome.bezel_thickness, 0.0);
+        assert!(!bare.host_draws_cutout(), "guest owns the cutout");
+
+        let (win_w, win_h) = default_window_for_device(800, 1280, 0.52, true);
+        let tablet = compute_layout_fit(win_w, win_h, 800, 1280, true);
+        assert!(!tablet.host_draws_cutout(), "no tablet punch-hole");
+
+        let landscape = compute_layout_fit(900, 500, 915, 412, true);
+        assert!(!landscape.host_draws_cutout());
+    }
+
+    #[test]
+    fn toolbar_icon_buttons_hit_test() {
+        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        for action in gfx::chrome::ToolbarAction::ALL {
+            let rect = layout.chrome.toolbar_button(action);
+            assert_eq!(
+                layout.chrome.toolbar_hit(rect.center_x(), rect.center_y()),
+                Some(action)
+            );
+            assert!(rect.y + rect.h <= gfx::chrome::TOOLBAR_H);
+        }
+        // Title and Tools zones sit left of the icon cluster.
+        let cluster_x = layout
+            .chrome
+            .toolbar_button(gfx::chrome::ToolbarAction::Home)
+            .x;
+        assert!(PICKER_ZONE_W + TOOLS_ZONE_W < cluster_x as f64);
+    }
+
+    #[test]
+    fn guest_point_maps_and_clamps_live_drag() {
+        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        let screen = layout.chrome.screen;
+        let (gx, gy) = guest_point(
+            &layout,
+            screen.center_x() as f64,
+            screen.center_y() as f64,
+            412,
+            915,
+        );
+        assert!((gx - 206.0).abs() < 1.0 && (gy - 457.5).abs() < 1.0);
+        // Dragging outside the screen clamps to the edge instead of
+        // dropping the live stream.
+        assert_eq!(guest_point(&layout, -100.0, -100.0, 412, 915), (0.0, 0.0));
+        assert_eq!(
+            guest_point(&layout, 10_000.0, 10_000.0, 412, 915),
+            (412.0, 915.0)
+        );
+    }
+
+    #[test]
+    fn shell_gesture_zones_keep_their_gestures() {
+        // Center of the screen: live stream to the app.
+        assert!(!starts_shell_gesture(206.0, 457.0, 412.0, 915.0, false));
+        // Edges, shade pull-down, bottom home, and Alt-pinch stay shell.
+        assert!(starts_shell_gesture(10.0, 457.0, 412.0, 915.0, false));
+        assert!(starts_shell_gesture(400.0, 457.0, 412.0, 915.0, false));
+        assert!(starts_shell_gesture(206.0, 20.0, 412.0, 915.0, false));
+        assert!(starts_shell_gesture(206.0, 900.0, 412.0, 915.0, false));
+        assert!(starts_shell_gesture(206.0, 457.0, 412.0, 915.0, true));
+    }
+
+    #[test]
+    fn compose_draws_toolbar_bezel_and_one_camera() {
+        let mut screen = gfx::Framebuffer::new(412, 915, 0xFFEB_F1FF);
+        screen.fill_aurora_wallpaper(false);
+        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        let mut out = None;
+        compose_simulator_frame(
+            &mut out,
+            &screen,
+            &layout,
+            "Pixel 7",
+            33,
+            true,
+            false,
+            false,
+            desktop::DesktopTheme::Light,
+            None,
+            false,
+            1.0,
+        );
+        let fb = out.expect("composed frame");
+        let palette = gfx::chrome::ChromeTheme::Light.palette();
+        // Toolbar strip from the light palette.
+        assert_eq!(fb.get_pixel(2, 2), palette.toolbar);
+        // The one host punch-hole lens over the guest screen.
+        let (cx, cy, _r) = layout.chrome.punch_hole.expect("punch-hole");
+        assert_eq!(fb.get_pixel(cx as i32, cy as i32), 0xFF16_202E);
+        // Bezel ring is the dark hardware frame even in light theme.
+        let bx = (layout.chrome.bezel.x + layout.chrome.bezel_thickness * 0.5) as i32;
+        let by = layout.chrome.bezel.center_y() as i32;
+        assert_eq!(fb.get_pixel(bx, by), palette.bezel);
+        // Open picker panel is the solid light panel (readable rows).
+        let mut out = None;
+        compose_simulator_frame(
+            &mut out,
+            &screen,
+            &layout,
+            "Pixel 7",
+            33,
+            true,
+            true,
+            false,
+            desktop::DesktopTheme::Light,
+            None,
+            false,
+            1.0,
+        );
+        let fb = out.expect("composed frame with picker");
+        assert_eq!(
+            fb.get_pixel((PICKER_X + PICKER_W - 6.0) as i32, (PICKER_Y + 10.0) as i32),
+            palette.panel
+        );
+    }
+
+    #[test]
+    fn scaled_layout_shrinks_around_device_center() {
+        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        let scaled = scaled_chrome_layout(&layout.chrome, 0.9);
+        assert!(scaled.screen.w < layout.chrome.screen.w);
+        assert!((scaled.bezel.center_x() - layout.chrome.bezel.center_x()).abs() < 0.01);
+        assert!((scaled.bezel.center_y() - layout.chrome.bezel.center_y()).abs() < 0.01);
+        assert_eq!(scaled.toolbar, layout.chrome.toolbar);
+        let same = scaled_chrome_layout(&layout.chrome, 1.0);
+        assert_eq!(same, layout.chrome);
     }
 }

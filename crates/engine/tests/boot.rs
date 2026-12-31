@@ -11,6 +11,25 @@ fn load(rel: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
+/// Launch the sample APK from its home-grid icon. Built-in entries
+/// come first in the merged grid, so on this 360x640 screen the
+/// installed app sits on the second home page: swipe there, then tap
+/// its cell center from the shared `HomeLayout` geometry.
+fn launch_sample_from_home(session: &mut engine::DeviceSession<Vec<u8>>) {
+    let layout = gfx::home::HomeLayout::compute(360.0, 640.0);
+    let index = engine::home::BUILTIN_HOME_APPS.len();
+    let page = index / layout.visible_capacity();
+    for _ in 0..page {
+        session
+            .swipe(300.0, 320.0, 100.0, 320.0)
+            .expect("page swipe");
+    }
+    let (cx, cy) = layout
+        .cell_center(index % layout.visible_capacity())
+        .expect("installed cell visible");
+    session.tap(cx, cy).expect("tap installed icon");
+}
+
 #[test]
 fn boot_headless_sample_apk() {
     let apk_bytes = load("examples/apk-sample/sample.apk");
@@ -64,8 +83,8 @@ fn launcher_tap_launch_home_back() {
     let fb = session.draw_frame().expect("launcher frame").clone();
     assert!(fb.count_pixels_not(0xFF101018) > 0);
 
-    // Tap the first (only) icon cell: center of cell (0,0).
-    session.tap(60.0, 96.0).expect("tap icon");
+    // Tap the installed app's icon in the merged home grid.
+    launch_sample_from_home(&mut session);
     assert_eq!(
         session.activity_class(),
         Some("Lcom/example/nyawithello/MainActivity;")
@@ -79,7 +98,7 @@ fn launcher_tap_launch_home_back() {
     assert!(session.is_launcher());
 
     // Relaunch, then Back (Activity.onBackPressed -> finish) returns to launcher.
-    session.tap(60.0, 96.0).expect("tap icon again");
+    launch_sample_from_home(&mut session);
     assert!(!session.is_launcher());
     session.press_back().expect("back");
     assert!(session.is_launcher());

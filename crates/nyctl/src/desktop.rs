@@ -1,6 +1,8 @@
-//! Desktop chrome helpers for the simulator window (stage 1 + 2 of the
-//! simulator polish plan): desk/toolbar theme, zoom presets, rotation
-//! animation, drag-and-drop overlay, punch-hole camera, and soft shadows.
+//! Desktop helpers for the simulator window: host theme, zoom presets,
+//! rotation animation, drag-and-drop overlay, and soft shadows. The
+//! window chrome itself (desk, toolbar, bezel, punch-hole, menus) is
+//! drawn by `gfx::chrome`; this module only keeps the host theme the
+//! drop overlay shares with it.
 //!
 //! Everything here is pure logic plus drawing helpers on top of
 //! [`gfx::Framebuffer`]; window/event wiring stays in `main.rs`:
@@ -178,24 +180,6 @@ impl DesktopTheme {
             },
         }
     }
-}
-
-/// Fill the whole framebuffer with the theme's desk gradient. Call first,
-/// before toolbar/device/panels.
-pub fn paint_desktop(fb: &mut Framebuffer, theme: DesktopTheme) {
-    let c = theme.colors();
-    fb.fill_gradient_v(c.desk, c.desk_bottom);
-}
-
-/// Paint the toolbar strip background plus its bottom hairline.
-/// `width`/`height` are the strip size in logical pixels (origin top-left).
-pub fn draw_toolbar_background(fb: &mut Framebuffer, theme: DesktopTheme, width: f32, height: f32) {
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let c = theme.colors();
-    fb.fill_rect(0.0, 0.0, width, height, c.toolbar);
-    fb.fill_rect(0.0, height - 1.0, width, height, c.toolbar_border);
 }
 
 // ---------------------------------------------------------------------------
@@ -602,28 +586,8 @@ fn draw_centered_text(
 }
 
 // ---------------------------------------------------------------------------
-// Punch-hole camera and soft shadow
+// Soft shadow
 // ---------------------------------------------------------------------------
-
-/// Draw a generic punch-hole front camera centered at (`cx`, `cy`) with the
-/// given outer `radius` (logical pixels): dark housing, hairline ring,
-/// blue-grey lens, and a small specular highlight. Draw after the screen
-/// blit so it sits on top of the guest frame.
-pub fn draw_punch_hole_camera(fb: &mut Framebuffer, cx: f32, cy: f32, radius: f32) {
-    if radius <= 0.0 || !radius.is_finite() {
-        return;
-    }
-    fb.fill_circle(cx, cy, radius, 0xFF05_070A);
-    fb.stroke_circle(cx, cy, (radius - 0.5).max(0.5), 1.0, 0x33FF_FFFF);
-    fb.fill_circle(cx, cy, radius * 0.58, 0xFF16_202E);
-    fb.fill_circle(cx, cy, radius * 0.30, 0xFF0B_1220);
-    fb.fill_circle(
-        cx - radius * 0.24,
-        cy - radius * 0.24,
-        (radius * 0.15).max(0.8),
-        0xB3BF_E3FF,
-    );
-}
 
 /// Draw a soft, layered drop shadow under a rounded rectangle. Draw before
 /// the rectangle itself; the shadow spreads ~18 logical pixels and is
@@ -841,23 +805,6 @@ mod tests {
     }
 
     #[test]
-    fn painting_desktop_and_toolbar_uses_theme_colors() {
-        let mut fb = Framebuffer::new(200, 160, 0);
-        paint_desktop(&mut fb, DesktopTheme::Dark);
-        assert_eq!(fb.get_pixel(100, 0), DesktopTheme::Dark.colors().desk);
-        draw_toolbar_background(&mut fb, DesktopTheme::Dark, 200.0, 42.0);
-        assert_eq!(fb.get_pixel(100, 10), DesktopTheme::Dark.colors().toolbar);
-        assert_eq!(
-            fb.get_pixel(100, 41),
-            DesktopTheme::Dark.colors().toolbar_border
-        );
-
-        let mut fb = Framebuffer::new(200, 160, 0);
-        paint_desktop(&mut fb, DesktopTheme::Light);
-        assert_eq!(fb.get_pixel(100, 0), DesktopTheme::Light.colors().desk);
-    }
-
-    #[test]
     fn drop_overlay_draws_panel_and_accent() {
         let mut fb = Framebuffer::new(640, 480, DesktopTheme::Dark.colors().desk);
         draw_drop_overlay(&mut fb, DesktopTheme::Dark, None);
@@ -870,21 +817,6 @@ mod tests {
         let accent = DesktopTheme::Dark.colors().accent;
         let row = panel.y as i32;
         assert!((0..640).any(|x| fb.get_pixel(x, row) == accent));
-    }
-
-    #[test]
-    fn punch_hole_camera_is_dark_with_lens() {
-        let mut fb = Framebuffer::new(120, 80, 0xFFFF_FFFF);
-        draw_punch_hole_camera(&mut fb, 60.0, 40.0, 12.0);
-        assert!(
-            luminance(fb.get_pixel(60, 40)) < 40.0,
-            "lens center is dark"
-        );
-        assert!(luminance(fb.get_pixel(60, 30)) < 40.0, "housing is dark");
-        assert_eq!(fb.get_pixel(5, 5), 0xFFFF_FFFF, "outside stays untouched");
-        // Degenerate radius is a no-op, not a panic.
-        draw_punch_hole_camera(&mut fb, 60.0, 40.0, 0.0);
-        draw_punch_hole_camera(&mut fb, 60.0, 40.0, f32::NAN);
     }
 
     #[test]

@@ -9,7 +9,9 @@ use std::time::Instant;
 
 pub mod anim;
 pub mod app_state;
+pub mod home;
 pub mod icons;
+pub mod input;
 pub mod render_apps;
 pub mod script;
 pub mod sensors;
@@ -22,6 +24,11 @@ use app_state::{
     eval_math_expr, AlarmItem, ClockTab, ContextMenu, NoteItem, SettingsPage, SystemAppsState,
 };
 use icons::*;
+use input::{
+    key_code_for_char, keycode, lifecycle_plan, swipe_timing, synthesize_swipe,
+    KeyEvent as EngineKeyEvent, KeyTracker, LifecycleCallback, LifecycleState,
+    SystemServicesSnapshot, TouchAction, TouchEvent as EngineTouchEvent, TouchTracker,
+};
 use render_apps::*;
 use sensors::{NavMode, SensorState};
 use shade::{ShadeStage, ShadeState};
@@ -145,10 +152,6 @@ pub enum SystemScreen {
     Browser,
 }
 
-const DOCK_H: f32 = 76.0;
-const LAUNCHER_COLS: u32 = 3;
-const LAUNCHER_CELL_H: f32 = 118.0;
-
 pub struct DeviceSession<W: Write> {
     vm: vm::Vm<W>,
     width: u32,
@@ -157,6 +160,21 @@ pub struct DeviceSession<W: Write> {
     instance_dir: Option<PathBuf>,
     activity_class: Option<String>,
     activity_handle: Option<u64>,
+    /// Lifecycle state of the current activity (None when no app).
+    lifecycle: LifecycleState,
+    /// In-flight touch stream being delivered to the app.
+    touch: TouchTracker,
+    /// Keys currently held down toward the app (auto-repeat tracking).
+    keys: KeyTracker,
+    /// Monotonic basis for MotionEvent/KeyEvent uptime timestamps.
+    event_clock: Instant,
+    /// Last system-services snapshot pushed into the framework holder.
+    services_pushed: Option<SystemServicesSnapshot>,
+    /// Clipboard version last seen from the framework (own pushes and
+    /// app writes), to tell app clipboard writes apart from echoes.
+    clipboard_version_seen: i64,
+    /// Framework dex predates system services; stop retrying pushes.
+    services_unavailable: bool,
     launcher_mode: bool,
     show_recents: bool,
     system_screen: SystemScreen,
@@ -177,6 +195,9 @@ pub struct DeviceSession<W: Write> {
     webcam_enabled: bool,
     webcam: Option<webcam::WebcamCapture>,
     dark_mode: bool,
+    /// True when the host window chrome draws the punch-hole camera
+    /// (bezel shown); the guest status bar then must not draw its own.
+    host_draws_cutout: bool,
     device_name: String,
     api_level: u32,
     toast: Option<(String, Instant)>,
@@ -222,6 +243,13 @@ impl<W: Write> DeviceSession<W> {
             instance_dir: None,
             activity_class: None,
             activity_handle: None,
+            lifecycle: LifecycleState::None,
+            touch: TouchTracker::new(),
+            keys: KeyTracker::new(),
+            event_clock: Instant::now(),
+            services_pushed: None,
+            clipboard_version_seen: 0,
+            services_unavailable: false,
             launcher_mode: true,
             show_recents: false,
             system_screen: SystemScreen::None,
@@ -242,6 +270,7 @@ impl<W: Write> DeviceSession<W> {
             webcam_enabled: false,
             webcam: None,
             dark_mode: true,
+            host_draws_cutout: false,
             device_name: "Pixel 7".to_owned(),
             api_level: 33,
             toast: None,
@@ -321,6 +350,24 @@ impl<W: Write> DeviceSession<W> {
         self.api_level = api_level;
     }
 
+    /// Tell the guest whether the host chrome draws the punch-hole
+    /// camera (bezel visible in the simulator window). When true the
+    /// status bar is drawn with `draw_cutout = false`, so exactly one
+    /// camera is visible; when false (bezel off, headless) the guest
+    /// draws the cutout itself on portrait phones.
+    pub fn set_host_draws_cutout(&mut self, host_draws: bool) {
+        self.host_draws_cutout = host_draws;
+    }
+
+    pub fn host_draws_cutout(&self) -> bool {
+        self.host_draws_cutout
+    }
+
+    /// Whether the guest status bar owns the punch-hole cutout.
+    fn guest_draws_cutout(&self) -> bool {
+        !self.host_draws_cutout && !self.device_name.contains("Tablet") && self.width < self.height
+    }
+
     pub fn set_size(&mut self, width: u32, height: u32) {
         self.width = width.max(240);
         self.height = height.max(320);
@@ -373,6 +420,7 @@ impl<W: Write> DeviceSession<W> {
 
     pub fn cycle_gps_preset(&mut self) {
         let name = self.sensors.cycle_gps_preset().to_owned();
+        self.sync_system_services();
         self.save_state();
         self.show_toast(format!("GPS: {name}"));
     }
@@ -380,6 +428,7 @@ impl<W: Write> DeviceSession<W> {
     pub fn cycle_network(&mut self) {
         self.sensors.network = self.sensors.network.next();
         self.qs_airplane = self.sensors.network == sensors::NetworkMode::Offline;
+        self.sync_system_services();
         self.save_state();
         self.show_toast(format!("Network: {}", self.sensors.network.as_str()));
     }
@@ -464,6 +513,7 @@ impl<W: Write> DeviceSession<W> {
     }
 
     fn enter_system_screen(&mut self, screen: SystemScreen, title: &str, id: &str) {
+        self.background_activity();
         self.capture_current_recent();
         self.system_screen = screen;
         self.stop_webcam_if_not_camera();
@@ -557,6 +607,27 @@ impl<W: Write> DeviceSession<W> {
         self.enter_system_screen(SystemScreen::Browser, "Browser", "sys:browser");
     }
 
+    fn open_settings_page(&mut self, page: SettingsPage) {
+        self.open_settings();
+        self.apps.settings_page = page;
+    }
+
+    fn open_clock_tab(&mut self, tab: ClockTab) {
+        self.apps.clock_tab = tab;
+        self.open_clock();
+    }
+
+    /// Open the app drawer (same state as the swipe-up gesture).
+    pub fn open_drawer(&mut self) {
+        self.apps.drawer_open = true;
+        self.apps.drawer_scroll = 0.0;
+        self.anim.drawer_slide = Some(Transition::start(220, self.sensors.slow_animations));
+    }
+
+    /// Route a home/drawer/recents target id. The `sys:*` shortcut ids
+    /// (see `home::BUILTIN_HOME_APPS`) open existing shell surfaces:
+    /// Clock tabs, Settings pages, shade, drawer, recents, or an
+    /// appearance action with a toast. None of them is a fake app.
     pub fn open_target_id(&mut self, id: &str) {
         match id {
             "sys:settings" => self.open_settings(),
@@ -570,6 +641,28 @@ impl<W: Write> DeviceSession<W> {
             "sys:phone" => self.open_phone(),
             "sys:messages" => self.open_messages(),
             "sys:browser" => self.open_browser(),
+            "sys:weather" => {
+                let msg = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
+                self.show_toast(msg);
+            }
+            "sys:alarms" => self.open_clock_tab(ClockTab::Alarm),
+            "sys:timer" => self.open_clock_tab(ClockTab::Timer),
+            "sys:stopwatch" => self.open_clock_tab(ClockTab::Stopwatch),
+            "sys:display" => self.open_settings_page(SettingsPage::Display),
+            "sys:sound" => self.open_settings_page(SettingsPage::Sound),
+            "sys:battery" => self.open_settings_page(SettingsPage::Battery),
+            "sys:network" => self.open_settings_page(SettingsPage::Network),
+            "sys:developer" => self.open_settings_page(SettingsPage::Developer),
+            "sys:wallpaper" => self.cycle_wallpaper(),
+            "sys:theme" => self.toggle_dark_mode(),
+            "sys:notifications" => self.open_notifications_shade(),
+            "sys:controls" => self.toggle_quick_settings(),
+            "sys:recents" => self.show_recents(),
+            "sys:all-apps" => self.open_drawer(),
+            "sys:call-log" => self.open_phone(),
+            "sys:downloads" => self.open_files(),
+            "sys:screenshots" => self.open_gallery(),
+            "sys:history" => self.open_browser(),
             other if other.starts_with("apk:") => {
                 let pkg = &other[4..];
                 let _ = self.launch_package(pkg);
@@ -581,7 +674,15 @@ impl<W: Write> DeviceSession<W> {
     pub fn toggle_power_lock(&mut self) {
         self.locked = !self.locked;
         if self.locked {
+            self.background_activity();
             self.webcam = None;
+        } else if self.activity_handle.is_some()
+            && !self.launcher_mode
+            && self.system_screen == SystemScreen::None
+        {
+            if let Err(e) = self.foreground_activity() {
+                eprintln!("[engine] unlock lifecycle failed: {e}");
+            }
         }
         self.quick_settings = false;
         self.shade.stage = ShadeStage::Closed;
@@ -774,6 +875,24 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn uninstall_package(&mut self, pkg: &str) {
+        let running = self
+            .installed
+            .iter()
+            .find(|a| a.info.package == pkg)
+            .and_then(|a| a.info.launchable_activity.clone());
+        if running.is_some()
+            && self.activity_class.is_some()
+            && self.lifecycle != LifecycleState::None
+            && self.activity_class.as_deref().is_some_and(|c| {
+                running
+                    .as_deref()
+                    .is_some_and(|r| c.contains(&r.replace('.', "/")))
+            })
+        {
+            self.destroy_activity();
+            self.launcher_mode = true;
+            self.system_screen = SystemScreen::None;
+        }
         self.installed.retain(|a| a.info.package != pkg);
         self.icons.remove(pkg);
         self.apps
@@ -800,11 +919,526 @@ impl<W: Write> DeviceSession<W> {
         self.activity_class.as_deref()
     }
 
+    // -------------------------------------------------------------------
+    // Activity lifecycle, input streams, and system services.
+    //
+    // The shell owns gestures and simulated device state; this section
+    // turns them into what Android would deliver to the app: ordered
+    // MotionEvent/KeyEvent streams, the full onCreate..onDestroy
+    // lifecycle, and location/network/clipboard state readable through
+    // framework system services (Context.getSystemService).
+    // -------------------------------------------------------------------
+
+    /// Uptime milliseconds, the timestamp basis for input events.
+    fn now_ms(&self) -> i64 {
+        self.event_clock.elapsed().as_millis() as i64
+    }
+
+    /// True when an APK activity is the foreground surface (not the
+    /// launcher, a system screen, recents, the shade, or lock screen),
+    /// i.e. when input streams belong to the app.
+    pub fn app_foreground(&self) -> bool {
+        self.activity_handle.is_some()
+            && !self.launcher_mode
+            && self.system_screen == SystemScreen::None
+            && !self.locked
+            && !self.show_recents
+            && self.shade.stage == ShadeStage::Closed
+            && !self.quick_settings
+            && !self.apps.drawer_open
+            && self.apps.context_menu.is_none()
+    }
+
+    pub fn lifecycle_state(&self) -> LifecycleState {
+        self.lifecycle
+    }
+
+    /// Call one lifecycle callback on the activity behind `handle`.
+    /// A callback the framework/app does not define at all (older
+    /// framework dex without onStart/onPause/...) is a no-op, matching
+    /// Android's empty default implementations; errors raised inside
+    /// an actual override still propagate.
+    fn call_lifecycle(&mut self, handle: u64, callback: LifecycleCallback) -> Result<()> {
+        let act = vm::Value::Ref(self.vm.get_root(handle));
+        let args: &[vm::Value] = match callback {
+            LifecycleCallback::Create => &[act, vm::Value::Ref(0)],
+            _ => &[act],
+        };
+        match self
+            .vm
+            .call_virtual(act, callback.method_name(), callback.signature(), args)
+        {
+            Ok(_) => Ok(()),
+            Err(vm::VmError::UnsupportedMethod {
+                name, signature, ..
+            }) if name == callback.method_name() && signature == callback.signature() => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Drive the current activity to `target`, firing the Android
+    /// callback sequence for the transition (see input::lifecycle_plan).
+    fn drive_lifecycle(&mut self, target: LifecycleState) -> Result<()> {
+        let Some(handle) = self.activity_handle else {
+            return Ok(());
+        };
+        let Some(plan) = lifecycle_plan(self.lifecycle, target) else {
+            return Ok(());
+        };
+        for callback in plan {
+            self.call_lifecycle(handle, callback)?;
+        }
+        self.lifecycle = target;
+        Ok(())
+    }
+
+    /// Cancel any in-flight touch stream / held keys toward the app,
+    /// so backgrounding never leaves a stuck pointer or key behind.
+    fn flush_input_to_app(&mut self) {
+        let now = self.now_ms();
+        let cancels = self.touch.cancel(now);
+        for ev in cancels {
+            let _ = self.dispatch_touch_event(ev);
+        }
+        for ev in self.keys.release_all(now) {
+            let _ = self.dispatch_key_event(ev);
+        }
+    }
+
+    /// onPause -> onStop (home, recents, lock, system screen over app).
+    fn background_activity(&mut self) {
+        if self.lifecycle == LifecycleState::Resumed {
+            self.flush_input_to_app();
+            if let Err(e) = self.drive_lifecycle(LifecycleState::Stopped) {
+                eprintln!("[engine] background lifecycle failed: {e}");
+            }
+        }
+    }
+
+    /// onRestart -> onStart -> onResume for an already-created activity.
+    fn foreground_activity(&mut self) -> Result<()> {
+        self.sync_system_services();
+        self.drive_lifecycle(LifecycleState::Resumed)
+    }
+
+    /// Full teardown of the current activity (finish, replacement,
+    /// uninstall of the running app): pause/stop/destroy as needed,
+    /// then release the handle. Caller fixes up shell navigation.
+    fn destroy_activity(&mut self) {
+        self.flush_input_to_app();
+        if let Err(e) = self.drive_lifecycle(LifecycleState::Destroyed) {
+            eprintln!("[engine] destroy lifecycle failed: {e}");
+        }
+        if let Some(handle) = self.activity_handle.take() {
+            self.vm.unpin_root(handle);
+        }
+        self.activity_class = None;
+        self.lifecycle = LifecycleState::None;
+        // Swallow a finish() raised by the callbacks above.
+        let _ = self.vm.consume_activity_finished();
+    }
+
+    /// If the app called finish() during dispatch, tear it down and
+    /// return to the launcher. Returns true when that happened.
+    fn check_activity_finished(&mut self) -> bool {
+        if self.activity_handle.is_some() && self.vm.consume_activity_finished() {
+            self.destroy_activity();
+            self.launcher_mode = true;
+            self.show_recents = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Materialize one MotionEvent and deliver it to the activity
+    /// (Activity.dispatchTouchEvent, falling back to the content view
+    /// on framework dexes that predate it). Returns whether the app
+    /// consumed the event.
+    fn dispatch_touch_event(&mut self, ev: EngineTouchEvent) -> Result<bool> {
+        let Some(handle) = self.activity_handle else {
+            return Ok(false);
+        };
+        let event = self.make_motion_event(&ev)?;
+        let Some(event) = event else {
+            return Ok(false);
+        };
+        let event_handle = match event {
+            vm::Value::Ref(r) if r != 0 => self.vm.pin_root(r),
+            _ => return Ok(false),
+        };
+        let result = (|| -> Result<bool> {
+            let act = vm::Value::Ref(self.vm.get_root(handle));
+            let ev_ref = vm::Value::Ref(self.vm.get_root(event_handle));
+            match self.vm.call_virtual(
+                act,
+                "dispatchTouchEvent",
+                "(Landroid/view/MotionEvent;)Z",
+                &[act, ev_ref],
+            ) {
+                Ok(ret) => Ok(matches!(ret, Some(vm::Value::Int(v)) if v != 0)),
+                Err(vm::VmError::UnsupportedMethod { name, .. })
+                    if name == "dispatchTouchEvent" =>
+                {
+                    // Older framework: deliver straight to content view.
+                    let act_ref = self.vm.get_root(handle);
+                    if let Some(vm::Value::Ref(view_ref)) =
+                        self.vm.get_field_by_name(act_ref, "contentView")
+                    {
+                        if view_ref != 0 {
+                            let view_handle = self.vm.pin_root(view_ref);
+                            let view = vm::Value::Ref(self.vm.get_root(view_handle));
+                            let ev_ref = vm::Value::Ref(self.vm.get_root(event_handle));
+                            let ret = self.vm.call_virtual(
+                                view,
+                                "dispatchTouchEvent",
+                                "(Landroid/view/MotionEvent;)Z",
+                                &[view, ev_ref],
+                            );
+                            self.vm.unpin_root(view_handle);
+                            return Ok(matches!(ret?, Some(vm::Value::Int(v)) if v != 0));
+                        }
+                    }
+                    Ok(false)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })();
+        self.vm.unpin_root(event_handle);
+        let handled = result?;
+        self.check_activity_finished();
+        Ok(handled)
+    }
+
+    fn make_motion_event(&mut self, ev: &EngineTouchEvent) -> Result<Option<vm::Value>> {
+        let f = |v: f32| vm::Value::Int(v.to_bits() as i32);
+        if ev.action == TouchAction::Scroll {
+            match self.vm.call_static(
+                "Landroid/view/MotionEvent;",
+                "obtainScroll",
+                "(JFFF)Landroid/view/MotionEvent;",
+                &[
+                    vm::Value::Long(ev.event_time_ms),
+                    f(ev.x),
+                    f(ev.y),
+                    f(ev.vscroll),
+                ],
+            ) {
+                Ok(v) => return Ok(v),
+                Err(vm::VmError::UnsupportedMethod { .. }) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Full Android signature with stream timestamps; fall back to
+        // the legacy (action, x, y) factory on older framework dexes.
+        match self.vm.call_static(
+            "Landroid/view/MotionEvent;",
+            "obtain",
+            "(JJIFFI)Landroid/view/MotionEvent;",
+            &[
+                vm::Value::Long(ev.down_time_ms),
+                vm::Value::Long(ev.event_time_ms),
+                vm::Value::Int(ev.action.android_code()),
+                f(ev.x),
+                f(ev.y),
+                vm::Value::Int(0),
+            ],
+        ) {
+            Ok(v) => Ok(v),
+            Err(vm::VmError::UnsupportedMethod { name, .. }) if name == "obtain" => {
+                Ok(self.vm.call_static(
+                    "Landroid/view/MotionEvent;",
+                    "obtain",
+                    "(IFF)Landroid/view/MotionEvent;",
+                    &[vm::Value::Int(ev.action.android_code()), f(ev.x), f(ev.y)],
+                )?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Deliver a validated touch stream; returns true if the app
+    /// consumed the final event.
+    fn dispatch_touch_stream(&mut self, events: Vec<EngineTouchEvent>) -> Result<bool> {
+        let mut handled = false;
+        for ev in events {
+            handled = self.dispatch_touch_event(ev)?;
+        }
+        Ok(handled)
+    }
+
+    /// Live touch stream entry points for presenters that report
+    /// pointer motion as it happens. When a shell surface is in front
+    /// they return Ok(false) and the shell keeps the gesture (tap /
+    /// swipe APIs); when the app is foreground the full
+    /// down/move/up/cancel stream reaches it with coordinates/times.
+    pub fn touch_down(&mut self, x: f32, y: f32) -> Result<bool> {
+        if !self.app_foreground() {
+            return Ok(false);
+        }
+        self.sensors.last_tap = Some((x, y, Instant::now()));
+        let events = self.touch.feed(TouchAction::Down, x, y, self.now_ms());
+        self.dispatch_touch_stream(events)
+    }
+
+    pub fn touch_move(&mut self, x: f32, y: f32) -> Result<bool> {
+        if !self.touch.is_active() {
+            return Ok(false);
+        }
+        let events = self.touch.feed(TouchAction::Move, x, y, self.now_ms());
+        self.dispatch_touch_stream(events)
+    }
+
+    pub fn touch_up(&mut self, x: f32, y: f32) -> Result<bool> {
+        if !self.touch.is_active() {
+            return Ok(false);
+        }
+        let events = self.touch.feed(TouchAction::Up, x, y, self.now_ms());
+        self.dispatch_touch_stream(events)
+    }
+
+    pub fn touch_cancel(&mut self) -> Result<bool> {
+        let events = self.touch.cancel(self.now_ms());
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.dispatch_touch_stream(events)
+    }
+
+    pub fn is_touch_active(&self) -> bool {
+        self.touch.is_active()
+    }
+
+    /// Deliver one KeyEvent to the activity. Ok(None) means the
+    /// framework dex predates KeyEvent dispatch (caller may fall back
+    /// to legacy behavior such as calling onBackPressed directly).
+    fn dispatch_key_event(&mut self, ev: EngineKeyEvent) -> Result<Option<bool>> {
+        let Some(handle) = self.activity_handle else {
+            return Ok(Some(false));
+        };
+        let event = match self.vm.instantiate("Landroid/view/KeyEvent;") {
+            Ok(v) => v,
+            Err(vm::VmError::ClassNotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let event_handle = match event {
+            vm::Value::Ref(r) if r != 0 => self.vm.pin_root(r),
+            _ => return Ok(Some(false)),
+        };
+        let result = (|| -> Result<Option<bool>> {
+            let ev_ref = vm::Value::Ref(self.vm.get_root(event_handle));
+            match self.vm.call_virtual(
+                ev_ref,
+                "<init>",
+                "(JJIIIII)V",
+                &[
+                    ev_ref,
+                    vm::Value::Long(ev.down_time_ms),
+                    vm::Value::Long(ev.event_time_ms),
+                    vm::Value::Int(ev.action.android_code()),
+                    vm::Value::Int(ev.key_code),
+                    vm::Value::Int(ev.repeat_count),
+                    vm::Value::Int(ev.meta_state),
+                    vm::Value::Int(ev.unicode_char),
+                ],
+            ) {
+                Ok(_) => {}
+                Err(vm::VmError::UnsupportedMethod { name, .. }) if name == "<init>" => {
+                    return Ok(None)
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let act = vm::Value::Ref(self.vm.get_root(handle));
+            let ev_ref = vm::Value::Ref(self.vm.get_root(event_handle));
+            match self.vm.call_virtual(
+                act,
+                "dispatchKeyEvent",
+                "(Landroid/view/KeyEvent;)Z",
+                &[act, ev_ref],
+            ) {
+                Ok(ret) => Ok(Some(matches!(ret, Some(vm::Value::Int(v)) if v != 0))),
+                Err(vm::VmError::UnsupportedMethod { name, .. }) if name == "dispatchKeyEvent" => {
+                    Ok(None)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })();
+        self.vm.unpin_root(event_handle);
+        let handled = result?;
+        self.check_activity_finished();
+        Ok(handled)
+    }
+
+    /// Key press toward the foreground app, with auto-repeat tracking:
+    /// repeated key_down of a held key increments repeatCount.
+    pub fn key_down(&mut self, key_code: i32, unicode_char: i32) -> Result<bool> {
+        if !self.app_foreground() {
+            return Ok(false);
+        }
+        let ev = self.keys.down(key_code, unicode_char, 0, self.now_ms());
+        Ok(self.dispatch_key_event(ev)?.unwrap_or(false))
+    }
+
+    pub fn key_up(&mut self, key_code: i32) -> Result<bool> {
+        let Some(ev) = self.keys.up(key_code, 0, self.now_ms()) else {
+            return Ok(false);
+        };
+        Ok(self.dispatch_key_event(ev)?.unwrap_or(false))
+    }
+
+    /// One complete key press (down + up) toward the foreground app.
+    fn press_key_to_app(&mut self, key_code: i32, unicode_char: i32) -> Result<bool> {
+        let down = self.key_down(key_code, unicode_char)?;
+        let up = self.key_up(key_code)?;
+        Ok(down || up)
+    }
+
+    // ---- system services (location / network / clipboard) ----
+
+    /// Push shell state into the framework SystemServices holder when
+    /// it changed, and pull back clipboard text the app wrote. Called
+    /// before launch/foreground/draw so the app always reads current
+    /// values and listeners fire on change. A framework dex that
+    /// predates system services disables this silently (logged once).
+    pub fn sync_system_services(&mut self) {
+        if self.services_unavailable {
+            return;
+        }
+        let snapshot = SystemServicesSnapshot::from_shell(&self.sensors, &self.apps.clipboard);
+        let changes = snapshot.changes_since(self.services_pushed.as_ref());
+        if changes.any() {
+            match self.push_system_services(&snapshot, changes) {
+                Ok(()) => self.services_pushed = Some(snapshot),
+                // Older framework dex without the services holder:
+                // disable pushes instead of failing every frame.
+                Err(EngineError::Vm(
+                    vm::VmError::UnsupportedMethod { .. } | vm::VmError::ClassNotFound(_),
+                )) => {
+                    eprintln!("[engine] system services unavailable (framework dex too old)");
+                    self.services_unavailable = true;
+                    return;
+                }
+                // An app listener threw; the holder state was still
+                // updated, so record the snapshot and keep going.
+                Err(e) => {
+                    eprintln!("[engine] system services listener failed: {e}");
+                    self.services_pushed = Some(snapshot);
+                }
+            }
+        }
+        self.pull_app_clipboard();
+    }
+
+    fn push_system_services(
+        &mut self,
+        snapshot: &SystemServicesSnapshot,
+        changes: input::ServiceChanges,
+    ) -> Result<()> {
+        const HOLDER: &str = "Landroid/os/SystemServices;";
+        if changes.location {
+            let wall_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            self.vm.call_static(
+                HOLDER,
+                "updateLocation",
+                "(DDDFIJ)V",
+                &[
+                    vm::Value::Double(snapshot.latitude),
+                    vm::Value::Double(snapshot.longitude),
+                    vm::Value::Double(snapshot.altitude_m),
+                    vm::Value::Int(snapshot.accuracy_m.to_bits() as i32),
+                    vm::Value::Int(snapshot.provider_code),
+                    vm::Value::Long(wall_ms),
+                ],
+            )?;
+        }
+        if changes.network {
+            self.vm.call_static(
+                HOLDER,
+                "updateNetwork",
+                "(IZZ)V",
+                &[
+                    vm::Value::Int(snapshot.network_type),
+                    vm::Value::Int(snapshot.network_connected as i32),
+                    vm::Value::Int(snapshot.network_metered as i32),
+                ],
+            )?;
+        }
+        if changes.clipboard {
+            self.vm
+                .call_static(HOLDER, "beginClipboardUpdate", "()V", &[])?;
+            for unit in snapshot.clipboard.encode_utf16() {
+                self.vm.call_static(
+                    HOLDER,
+                    "appendClipboardChar",
+                    "(I)V",
+                    &[vm::Value::Int(unit as i32)],
+                )?;
+            }
+            if let Some(vm::Value::Long(version)) =
+                self.vm
+                    .call_static(HOLDER, "commitClipboardUpdate", "()J", &[])?
+            {
+                self.clipboard_version_seen = version;
+            }
+        }
+        Ok(())
+    }
+
+    /// If the app wrote the clipboard (version moved past our own
+    /// pushes), adopt its text as the shell clipboard.
+    fn pull_app_clipboard(&mut self) {
+        const HOLDER: &str = "Landroid/os/SystemServices;";
+        let version = match self.vm.call_static(HOLDER, "clipboardVersion", "()J", &[]) {
+            Ok(Some(vm::Value::Long(v))) => v,
+            Ok(_) => return,
+            Err(_) => {
+                self.services_unavailable = true;
+                return;
+            }
+        };
+        if version == self.clipboard_version_seen {
+            return;
+        }
+        self.clipboard_version_seen = version;
+        let len = match self.vm.call_static(HOLDER, "clipboardLength", "()I", &[]) {
+            Ok(Some(vm::Value::Int(n))) if n >= 0 => n as usize,
+            _ => return,
+        };
+        let mut units = Vec::with_capacity(len);
+        for i in 0..len {
+            match self.vm.call_static(
+                HOLDER,
+                "clipboardCharAt",
+                "(I)I",
+                &[vm::Value::Int(i as i32)],
+            ) {
+                Ok(Some(vm::Value::Int(u))) => units.push(u as u16),
+                _ => return,
+            }
+        }
+        let text = String::from_utf16_lossy(&units);
+        if text != self.apps.clipboard {
+            self.apps.clipboard = text;
+            // Keep the pushed snapshot in step so we do not echo the
+            // app's own clipboard back at it as a shell change.
+            if let Some(pushed) = &mut self.services_pushed {
+                pushed.clipboard = self.apps.clipboard.clone();
+            }
+        }
+    }
+
     pub fn launch_package(&mut self, package: &str) -> Result<String> {
+        // Recents cards key apps by launchable activity name while
+        // launcher entries key by package; accept either.
         let bytes = self
             .installed
             .iter()
-            .find(|a| a.info.package == package)
+            .find(|a| {
+                a.info.package == package || a.info.launchable_activity.as_deref() == Some(package)
+            })
             .map(|a| a.apk_bytes.clone())
             .ok_or_else(|| EngineError::Message(format!("package not installed: {package}")))?;
         self.launch_apk(bytes)
@@ -822,13 +1456,6 @@ impl<W: Write> DeviceSession<W> {
 
     pub fn launch_apk(&mut self, apk_bytes: Vec<u8>) -> Result<String> {
         let archive = apk::ApkArchive::parse(&apk_bytes)?;
-        self.native_libs = load_apk_native_libs(&apk_bytes)?;
-        self.vm.load_native_libs_from_apk(&apk_bytes);
-        for lib in &self.native_libs {
-            if let Err(e) = self.vm.call_jni_on_load(&lib.name, 0x1234, 0) {
-                eprintln!("[ndk] JNI_OnLoad for {} not invoked: {e}", lib.name);
-            }
-        }
         let activity_name = archive
             .info
             .launchable_activity
@@ -839,6 +1466,32 @@ impl<W: Write> DeviceSession<W> {
         } else {
             format!("L{};", activity_name.replace('.', "/"))
         };
+        // Relaunching the already-created activity brings it back to
+        // the front (onRestart/onStart/onResume) instead of creating
+        // a second instance, like tapping its launcher icon on Android.
+        if self.activity_handle.is_some()
+            && self.activity_class.as_deref() == Some(activity_class.as_str())
+            && self.lifecycle != LifecycleState::Destroyed
+        {
+            self.launcher_mode = false;
+            self.show_recents = false;
+            self.system_screen = SystemScreen::None;
+            self.apps.drawer_open = false;
+            self.foreground_activity()?;
+            return Ok(activity_name);
+        }
+        // Single-activity task model: a different app replaces the
+        // current one, which is paused/stopped/destroyed first.
+        if self.activity_handle.is_some() {
+            self.destroy_activity();
+        }
+        self.native_libs = load_apk_native_libs(&apk_bytes)?;
+        self.vm.load_native_libs_from_apk(&apk_bytes);
+        for lib in &self.native_libs {
+            if let Err(e) = self.vm.call_jni_on_load(&lib.name, 0x1234, 0) {
+                eprintln!("[ndk] JNI_OnLoad for {} not invoked: {e}", lib.name);
+            }
+        }
         for dex_name in archive.info.dex_files.clone() {
             let Some(bytes) = archive.read_entry(&dex_name)? else {
                 return Err(EngineError::Message(format!("missing entry {dex_name}")));
@@ -857,29 +1510,25 @@ impl<W: Write> DeviceSession<W> {
             }
         };
         let act_handle = self.vm.pin_root(act_ref);
+        // Location/network/clipboard must already read correctly from
+        // inside onCreate, so push shell state before lifecycle runs.
+        self.sync_system_services();
+        self.activity_handle = Some(act_handle);
+        self.activity_class = Some(activity_class);
+        self.lifecycle = LifecycleState::None;
         let init_res = (|| -> Result<()> {
             let a = vm::Value::Ref(self.vm.get_root(act_handle));
             self.vm.call_virtual(a, "<init>", "()V", &[a])?;
-            let a = vm::Value::Ref(self.vm.get_root(act_handle));
-            self.vm.call_virtual(
-                a,
-                "onCreate",
-                "(Landroid/os/Bundle;)V",
-                &[a, vm::Value::Ref(0)],
-            )?;
-            let a = vm::Value::Ref(self.vm.get_root(act_handle));
-            self.vm.call_virtual(a, "onResume", "()V", &[a])?;
-            Ok(())
+            // onCreate -> onStart -> onResume.
+            self.drive_lifecycle(LifecycleState::Resumed)
         })();
         if let Err(e) = init_res {
+            self.activity_handle = None;
+            self.activity_class = None;
+            self.lifecycle = LifecycleState::None;
             self.vm.unpin_root(act_handle);
             return Err(e);
         }
-
-        if let Some(prev) = self.activity_handle.replace(act_handle) {
-            self.vm.unpin_root(prev);
-        }
-        self.activity_class = Some(activity_class);
         self.launcher_mode = false;
         self.show_recents = false;
         self.system_screen = SystemScreen::None;
@@ -899,6 +1548,15 @@ impl<W: Write> DeviceSession<W> {
 
     pub fn text_input(&mut self, ch: char) {
         if self.locked {
+            return;
+        }
+        // Foreground app receives a real KeyEvent down/up pair with
+        // the unicode character, like a hardware keyboard / IME commit.
+        if self.app_foreground() {
+            let code = key_code_for_char(ch).unwrap_or(0);
+            if let Err(e) = self.press_key_to_app(code, ch as i32) {
+                eprintln!("[engine] key dispatch failed: {e}");
+            }
             return;
         }
         if self.system_screen == SystemScreen::Notes && self.apps.note_editing.is_some() {
@@ -936,6 +1594,12 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn backspace(&mut self) {
+        if self.app_foreground() {
+            if let Err(e) = self.press_key_to_app(keycode::DEL, 0) {
+                eprintln!("[engine] key dispatch failed: {e}");
+            }
+            return;
+        }
         if self.system_screen == SystemScreen::Notes && self.apps.note_editing.is_some() {
             self.apps.note_draft.pop();
         } else if self.system_screen == SystemScreen::Messages {
@@ -955,6 +1619,12 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn submit_enter(&mut self) {
+        if self.app_foreground() {
+            if let Err(e) = self.press_key_to_app(keycode::ENTER, '\n' as i32) {
+                eprintln!("[engine] key dispatch failed: {e}");
+            }
+            return;
+        }
         if self.system_screen == SystemScreen::Calc {
             let expr = self.calc_expr.clone();
             let res = eval_math_expr(&expr);
@@ -998,6 +1668,25 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn scroll(&mut self, delta_y: f32) {
+        if self.app_foreground() {
+            // Wheel/trackpad scroll reaches the app as ACTION_SCROLL
+            // at screen center; Android's AXIS_VSCROLL is negative
+            // when scrolling content down.
+            let now = self.now_ms();
+            let ev = EngineTouchEvent {
+                action: TouchAction::Scroll,
+                x: self.width as f32 * 0.5,
+                y: self.height as f32 * 0.5,
+                down_time_ms: now,
+                event_time_ms: now,
+                pointer_id: 0,
+                vscroll: -delta_y,
+            };
+            if let Err(e) = self.dispatch_touch_event(ev) {
+                eprintln!("[engine] scroll dispatch failed: {e}");
+            }
+            return;
+        }
         if self.apps.drawer_open {
             self.apps.drawer_scroll = (self.apps.drawer_scroll - delta_y * 28.0).clamp(0.0, 420.0);
         } else if self.system_screen == SystemScreen::Settings {
@@ -1022,6 +1711,10 @@ impl<W: Write> DeviceSession<W> {
 
     pub fn paste_clipboard(&mut self, text: &str) {
         self.apps.clipboard = text.to_owned();
+        // Publish to the app's ClipboardManager first; a foreground
+        // app then also receives the text as key input (paste into
+        // the focused field), shell surfaces keep the old behavior.
+        self.sync_system_services();
         for ch in text.chars() {
             if ch != '\r' && ch != '\n' {
                 self.text_input(ch);
@@ -1030,7 +1723,9 @@ impl<W: Write> DeviceSession<W> {
         self.show_toast("Pasted");
     }
 
-    pub fn copy_clipboard(&self) -> String {
+    pub fn copy_clipboard(&mut self) -> String {
+        // Adopt any clipboard text the app set before reporting.
+        self.sync_system_services();
         if self.system_screen == SystemScreen::Calc {
             self.calc_expr.clone()
         } else if self.system_screen == SystemScreen::Notes && self.apps.note_editing.is_some() {
@@ -1048,50 +1743,42 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn long_press(&mut self, x: f32, y: f32) {
+        if self.app_foreground() {
+            // Held press: DOWN, a MOVE at the same spot after the
+            // long-press timeout, then UP, so apps can implement
+            // long-press from the stream timing.
+            let start = self.now_ms();
+            let events = synthesize_swipe(x, y, x, y, start, 500, 1);
+            let _ = self.touch.feed(TouchAction::Down, x, y, start);
+            let _ = self.touch.feed(TouchAction::Up, x, y, start + 500);
+            if let Err(e) = self.dispatch_touch_stream(events) {
+                eprintln!("[engine] long-press dispatch failed: {e}");
+            }
+            return;
+        }
         if self.locked || !self.launcher_mode || self.show_recents {
             return;
         }
-        if let Some(idx) = self.launcher_hit(x, y) {
-            let app = &self.installed[idx];
-            let lbl = app
-                .info
-                .application_label
-                .clone()
-                .unwrap_or_else(|| app.info.package.clone());
+        if let Some(item) = self.home_hit(x, y) {
+            let (target_id, is_apk) = match item.kind {
+                gfx::home::HomeItemKind::Builtin => (
+                    home::BUILTIN_HOME_APPS[item.source_index]
+                        .target_id
+                        .to_owned(),
+                    false,
+                ),
+                gfx::home::HomeItemKind::Installed => (
+                    format!("apk:{}", self.installed[item.source_index].info.package),
+                    true,
+                ),
+            };
             self.apps.context_menu = Some(ContextMenu {
-                app_label: lbl,
-                target_id: format!("apk:{}", app.info.package),
+                app_label: item.label,
+                target_id,
                 x,
                 y,
-                is_apk: true,
+                is_apk,
             });
-            return;
-        }
-        // Check built-in icon grid
-        let (w, h) = (self.width as f32, self.height as f32);
-        let g_cols: usize = if w > h { 4 } else { LAUNCHER_COLS as usize };
-        let grid_top = if w > h { 98.0 } else { 116.0 };
-        if self.installed.is_empty() && y >= grid_top && y < grid_top + 290.0 {
-            let col = (x / (w / g_cols as f32).max(1.0)) as usize;
-            let row = ((y - grid_top) / 96.0) as usize;
-            let items: [(&str, &str); 7] = [
-                ("Clock", "sys:clock"),
-                ("Calc", "sys:calc"),
-                ("Notes", "sys:notes"),
-                ("Gallery", "sys:gallery"),
-                ("Phone", "sys:phone"),
-                ("Messages", "sys:messages"),
-                ("Browser", "sys:browser"),
-            ];
-            if let Some(&(lbl, id)) = items.get(row * g_cols + col) {
-                self.apps.context_menu = Some(ContextMenu {
-                    app_label: lbl.to_owned(),
-                    target_id: id.to_owned(),
-                    x,
-                    y,
-                    is_apk: false,
-                });
-            }
         }
     }
 
@@ -1100,6 +1787,10 @@ impl<W: Write> DeviceSession<W> {
     // -----------------------------------------------------------------------
 
     pub fn draw_frame(&mut self) -> Result<&gfx::Framebuffer> {
+        // Location/network/clipboard changes made anywhere in the
+        // shell (quick settings, sensors panel, paste) reach the app
+        // before the next frame; app clipboard writes are pulled back.
+        self.sync_system_services();
         self.anim.tick_cleanup();
         let clock = LocalClock::now();
 
@@ -1231,6 +1922,7 @@ impl<W: Write> DeviceSession<W> {
         let dark = self.dark_mode;
         let (w, h) = (self.width as f32, self.height as f32);
         let aod = self.sensors.aod_enabled;
+        let draw_cutout = self.guest_draws_cutout();
         let fg = if dark || aod { 0xFFFFFFFF } else { 0xFF0F172A };
         let fg_muted = if dark || aod { 0xCCFFFFFF } else { 0xAA0F172A };
         self.vm
@@ -1243,15 +1935,7 @@ impl<W: Write> DeviceSession<W> {
         } else {
             fb.fill_aurora_wallpaper_preset(dark, self.sensors.wallpaper_id);
         }
-        draw_status_bar_ex(
-            fb,
-            w,
-            true,
-            dark || aod,
-            &self.device_name,
-            &self.sensors,
-            clock,
-        );
+        draw_status_bar_ex(fb, w, true, dark || aod, draw_cutout, &self.sensors, clock);
 
         let time_str = self
             .sensors
@@ -1983,31 +2667,50 @@ impl<W: Write> DeviceSession<W> {
     fn draw_system_bars(&mut self, clock: &LocalClock) {
         let (w, h) = (self.width as f32, self.height as f32);
         let dark = self.dark_mode;
+        let draw_cutout = self.guest_draws_cutout();
         let Some(fb) = self.vm.framebuffer_mut() else {
             return;
         };
-        draw_status_bar_ex(fb, w, false, dark, &self.device_name, &self.sensors, clock);
+        draw_status_bar_ex(fb, w, false, dark, draw_cutout, &self.sensors, clock);
         draw_nav_bar(fb, w, h, dark, self.sensors.nav_mode);
     }
 
-    fn launcher_origin_y(&self) -> f32 {
-        if self.show_recents && !self.recents.is_empty() {
-            96.0
-        } else {
-            56.0
-        }
+    /// Merged home entries (built-ins first, installed APKs after).
+    fn home_items(&self) -> Vec<gfx::home::HomeItem> {
+        let labels: Vec<String> = self
+            .installed
+            .iter()
+            .map(|app| {
+                app.info
+                    .application_label
+                    .clone()
+                    .unwrap_or_else(|| app.info.package.clone())
+            })
+            .collect();
+        home::home_items(&labels)
     }
 
     fn draw_launcher_frame(&mut self, clock: &LocalClock) {
-        let origin_y = self.launcher_origin_y();
         let show_recents = self.show_recents;
         let dark = self.dark_mode;
         let (w, h) = (self.width, self.height);
         let (wf, hf) = (w as f32, h as f32);
-        let fg = if dark { 0xFFFFFFFF } else { 0xFF0F172A };
+        let fg = gfx::home::home_label_color(dark);
         let fg_muted = if dark { 0xCCFFFFFF } else { 0xAA0F172A };
         let glass_bg = if dark { 0x2EFFFFFF } else { 0x88FFFFFF };
         let glass_border = if dark { 0x44FFFFFF } else { 0x99FFFFFF };
+        let draw_cutout = self.guest_draws_cutout();
+        let layout = gfx::home::HomeLayout::compute(wf, hf);
+        let items = self.home_items();
+        let (page, offset) = home::clamp_home_page(&layout, items.len(), self.apps.home_page);
+        self.apps.home_page = page;
+        let page_count = home::home_page_count(&layout, items.len());
+        let search_query = if self.apps.search_active && !self.apps.search_query.is_empty() {
+            format!("{}|", self.apps.search_query)
+        } else {
+            self.apps.search_query.clone()
+        };
+        let search_active = self.apps.search_active;
 
         self.vm.begin_frame_hidpi(
             w,
@@ -2019,7 +2722,7 @@ impl<W: Write> DeviceSession<W> {
             return;
         };
         fb.fill_aurora_wallpaper_preset(dark, self.sensors.wallpaper_id);
-        draw_status_bar_ex(fb, wf, true, dark, &self.device_name, &self.sensors, clock);
+        draw_status_bar_ex(fb, wf, true, dark, draw_cutout, &self.sensors, clock);
 
         if show_recents {
             draw_recents_carousel(fb, wf, hf, dark, &self.apps);
@@ -2027,194 +2730,118 @@ impl<W: Write> DeviceSession<W> {
             return;
         }
 
-        let cell_w = (w / LAUNCHER_COLS) as f32;
-        if self.installed.is_empty() {
-            // Live Pixel At-a-Glance widget (real date + GPS city + weather)
-            let date_str = clock.short_date();
-            fb.draw_text(&date_str, 20.0, 56.0, 20.0, fg);
-            fb.fill_circle(26.0, 74.0, 5.5, 0xFFFBBF24);
-            let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
-            fb.draw_text(&wx, 38.0, 78.0, 13.0, fg_muted);
-
+        // At-a-glance widget in the band the home layout reserves
+        // between the status bar and the grid: real date, weather, GPS.
+        let date_str = clock.short_date();
+        fb.draw_text(&date_str, 20.0, 58.0, 20.0, fg);
+        fb.fill_circle(26.0, 76.0, 5.5, 0xFFFBBF24);
+        let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
+        fb.draw_text(&wx, 38.0, 80.0, 13.0, fg_muted);
+        if wf >= 380.0 {
             let api_tag = format!("{} · API {}", self.device_name, self.api_level);
             let atw = fb.measure_text(&api_tag, 10.5);
-            fb.fill_round_rect_alpha(wf - atw - 30.0, 42.0, atw + 18.0, 22.0, 11.0, glass_bg);
+            fb.fill_round_rect_alpha(wf - atw - 30.0, 44.0, atw + 18.0, 22.0, 11.0, glass_bg);
             fb.stroke_round_rect(
                 wf - atw - 30.0,
-                42.0,
+                44.0,
                 atw + 18.0,
                 22.0,
                 11.0,
                 0.8,
                 glass_border,
             );
-            fb.draw_text(&api_tag, wf - atw - 21.0, 57.0, 10.5, fg);
-
-            // ZERO duplicates with Dock (Dock = Camera, Files, Settings, About)!
-            let builtin_grid: [(&str, u32, u8); 7] = [
-                ("Clock", 0xFF0EA5E9, 3),
-                ("Calc", 0xFF14B8A6, 4),
-                ("Notes", 0xFFEAB308, 8),
-                ("Gallery", 0xFF0284C7, 7),
-                ("Phone", 0xFF22C55E, 11),
-                ("Messages", 0xFF3B82F6, 9),
-                ("Browser", 0xFF10B981, 10),
-            ];
-            let g_cols: u32 = if wf > hf { 4 } else { LAUNCHER_COLS };
-            let gc_w = wf / g_cols as f32;
-            let grid_top = if wf > hf { 98.0 } else { 116.0 };
-            let row_h = 96.0;
-            for (i, (label, color, kind)) in builtin_grid.iter().enumerate() {
-                let col = (i as u32) % g_cols;
-                let row = (i as u32) / g_cols;
-                let cx = col as f32 * gc_w + gc_w * 0.5;
-                let cy = grid_top + row as f32 * row_h + 26.0;
-                if cy + 50.0 > hf - DOCK_H - 68.0 {
-                    continue;
-                }
-                fb.fill_circle(cx, cy + 2.0, 26.0, 0x33000000);
-                fb.fill_circle(cx, cy, 26.0, *color);
-                fb.stroke_circle(cx, cy, 26.0, 0.9, 0x44FFFFFF);
-                let gcol = if *kind == 8 { 0xFF0F172A } else { 0xFFFFFFFF };
-                draw_app_glyph(fb, cx, cy, *kind, label, gcol);
-                let lw = fb.measure_text(label, 11.0);
-                fb.draw_text(label, cx - lw * 0.5, cy + 42.0, 11.0, fg);
-            }
-        } else {
-            fb.draw_text("NyawitDroid", 16.0, 44.0, 16.0, fg);
-            for (i, app) in self.installed.iter().enumerate() {
-                let col = (i as u32) % LAUNCHER_COLS;
-                let row = (i as u32) / LAUNCHER_COLS;
-                let cx = col as f32 * cell_w;
-                let cy = origin_y + row as f32 * LAUNCHER_CELL_H;
-                if cy + LAUNCHER_CELL_H > hf - DOCK_H - 54.0 {
-                    break;
-                }
-                let icon_cx = cx + cell_w * 0.5;
-                match self.icons.get(&app.info.package).and_then(|o| o.as_ref()) {
-                    Some((iw, ih, pixels)) => {
-                        fb.draw_bitmap_scaled(
-                            pixels,
-                            *iw,
-                            *ih,
-                            icon_cx - 24.0,
-                            cy + 12.0,
-                            48.0,
-                            48.0,
-                        );
-                    }
-                    None => {
-                        fb.fill_circle(icon_cx, cy + 38.0, 25.0, 0x33000000);
-                        fb.fill_circle(icon_cx, cy + 36.0, 25.0, 0xFF6366F1);
-                        let label = app
-                            .info
-                            .application_label
-                            .as_deref()
-                            .unwrap_or(&app.info.package);
-                        let initial: String = label.chars().take(1).collect();
-                        let tw = fb.measure_text(&initial, 23.0);
-                        fb.draw_text(&initial, icon_cx - tw / 2.0, cy + 44.0, 23.0, 0xFFFFFFFF);
-                    }
-                }
-                let label = app
-                    .info
-                    .application_label
-                    .as_deref()
-                    .unwrap_or(&app.info.package);
-                let mut shown = label.to_owned();
-                while fb.measure_text(&shown, 11.0) > cell_w - 8.0 && shown.chars().count() > 1 {
-                    shown.pop();
-                }
-                let tw = fb.measure_text(&shown, 11.0);
-                fb.draw_text(&shown, cx + (cell_w - tw) / 2.0, cy + 77.0, 11.0, fg);
-            }
+            fb.draw_text(&api_tag, wf - atw - 21.0, 59.0, 10.5, fg);
         }
 
-        // Tablet taskbar or Phone Dock + live Search pill
+        // Dense grid from the shared home layout: built-ins and
+        // installed APKs together, one page at a time. The same
+        // layout drives tap/long-press hit-testing below.
+        let page_items = &items[offset..];
+        gfx::home::draw_home_grid(
+            fb,
+            &layout,
+            page_items,
+            dark,
+            |fb, item, cx, cy, r| match item.kind {
+                gfx::home::HomeItemKind::Builtin => {
+                    let builtin = &home::BUILTIN_HOME_APPS[item.source_index];
+                    fb.fill_circle(cx, cy, r, builtin.color);
+                    fb.stroke_circle(cx, cy, r, 0.9, 0x44FFFFFF);
+                    let glyph = if builtin.kind == 8 {
+                        0xFF0F172A
+                    } else {
+                        0xFFFFFFFF
+                    };
+                    draw_app_glyph(fb, cx, cy, builtin.kind, builtin.label, glyph);
+                }
+                gfx::home::HomeItemKind::Installed => {
+                    let app = &self.installed[item.source_index];
+                    match self.icons.get(&app.info.package).and_then(|o| o.as_ref()) {
+                        Some((iw, ih, pixels)) => {
+                            fb.draw_bitmap_scaled(
+                                pixels,
+                                *iw,
+                                *ih,
+                                cx - r,
+                                cy - r,
+                                r * 2.0,
+                                r * 2.0,
+                            );
+                        }
+                        None => {
+                            fb.fill_circle(cx, cy, r, 0xFF6366F1);
+                            fb.stroke_circle(cx, cy, r, 0.9, 0x44FFFFFF);
+                            draw_app_glyph(fb, cx, cy, 99, &item.label, 0xFFFFFFFF);
+                        }
+                    }
+                }
+            },
+        );
+
         if wf >= 600.0 {
+            // Tablet/landscape keeps the floating taskbar; the grid
+            // above still pages through every entry.
             draw_tablet_taskbar(fb, wf, hf, dark);
         } else {
-            let dock_margin = 14.0;
-            let dock_w = wf - dock_margin * 2.0;
-            let dock_y = hf - DOCK_H - 14.0;
-            let search_y = dock_y - 50.0;
-            fb.fill_round_rect_alpha(dock_margin, search_y, dock_w, 38.0, 19.0, glass_bg);
-            fb.stroke_round_rect(
-                dock_margin,
-                search_y,
-                dock_w,
-                38.0,
-                19.0,
-                if self.apps.search_active { 1.4 } else { 0.9 },
-                if self.apps.search_active {
-                    0xFF6366F1
-                } else {
-                    glass_border
-                },
-            );
-            draw_search_icon(fb, dock_margin + 21.0, search_y + 19.0, fg);
-            let sq = if self.apps.search_query.is_empty() {
-                "Search apps & =math".to_owned()
-            } else if self.apps.search_active {
-                format!("{}|", self.apps.search_query)
-            } else {
-                self.apps.search_query.clone()
-            };
-            fb.draw_text(
-                &sq,
-                dock_margin + 38.0,
-                search_y + 24.0,
-                12.5,
-                if self.apps.search_query.is_empty() {
-                    fg_muted
-                } else {
-                    fg
-                },
-            );
-            fb.fill_circle(
-                dock_margin + dock_w - 34.0,
-                search_y + 19.0,
-                4.0,
-                0xFF38BDF8,
-            );
-            fb.fill_circle(
-                dock_margin + dock_w - 20.0,
-                search_y + 19.0,
-                4.0,
-                0xFFA855F7,
-            );
-
-            // Dock: 4 unique icons (Camera / Files / Settings / About)
-            fb.fill_round_rect_alpha(dock_margin, dock_y, dock_w, DOCK_H - 6.0, 26.0, glass_bg);
-            fb.stroke_round_rect(
-                dock_margin,
-                dock_y,
-                dock_w,
-                DOCK_H - 6.0,
-                26.0,
-                1.0,
-                glass_border,
-            );
-            let dock_items: [(&str, u32, u8); 4] = [
-                ("Camera", 0xFF1E293B, 6),
-                ("Files", 0xFFF59E0B, 5),
-                ("Settings", 0xFF475569, 0),
-                ("About", 0xFF0D9488, 1),
-            ];
-            let slot_w = dock_w / dock_items.len() as f32;
-            for (i, (label, color, kind)) in dock_items.iter().enumerate() {
-                let sx = dock_margin + (i as f32 + 0.5) * slot_w;
-                let iy = dock_y + 29.0;
+            gfx::home::draw_search_and_dock(fb, &layout, dark, &search_query);
+            if search_active {
+                let s = layout.search;
+                fb.stroke_round_rect(s.x, s.y, s.w, s.h, s.h * 0.5, 1.4, 0xFF6366F1);
+            }
+            for (slot, &index) in home::DOCK_HOME_INDICES.iter().enumerate() {
+                let builtin = &home::BUILTIN_HOME_APPS[index];
+                let Some((sx, iy)) = layout.dock_slot_center(slot as u32) else {
+                    continue;
+                };
                 fb.fill_circle(sx, iy + 2.0, 20.0, 0x33000000);
-                fb.fill_circle(sx, iy, 20.0, *color);
+                fb.fill_circle(sx, iy, 20.0, builtin.color);
                 fb.stroke_circle(sx, iy, 20.0, 0.9, 0x44FFFFFF);
-                draw_app_glyph(fb, sx, iy, *kind, label, 0xFFFFFFFF);
-                let lw = fb.measure_text(label, 9.5);
-                fb.draw_text(label, sx - lw * 0.5, dock_y + 62.0, 9.5, fg);
+                draw_app_glyph(fb, sx, iy, builtin.kind, builtin.label, 0xFFFFFFFF);
+                let lw = fb.measure_text(builtin.label, 9.5);
+                fb.draw_text(builtin.label, sx - lw * 0.5, layout.dock.y + 58.0, 9.5, fg);
             }
         }
 
-        // Swipe indicator pill on Home Screen
+        // Page dots when the entries span more than one page.
+        if page_count > 1 {
+            let dots_y = if wf >= 600.0 {
+                hf - 80.0
+            } else {
+                layout.search.y - 14.0
+            };
+            let total_w = page_count as f32 * 14.0 - 6.0;
+            for i in 0..page_count {
+                let cx = wf * 0.5 - total_w * 0.5 + i as f32 * 14.0 + 4.0;
+                let (r, color) = if i == page {
+                    (4.0, fg)
+                } else {
+                    (3.0, fg_muted)
+                };
+                fb.fill_circle(cx, dots_y, r, color);
+            }
+        }
+
+        // Gesture indicator pill.
         fb.fill_round_rect_alpha(
             wf * 0.5 - 50.0,
             hf - 8.5,
@@ -2225,25 +2852,15 @@ impl<W: Write> DeviceSession<W> {
         );
     }
 
-    fn launcher_hit(&self, x: f32, y: f32) -> Option<usize> {
-        let cell_w = (self.width / LAUNCHER_COLS) as f32;
-        if cell_w <= 0.0 {
-            return None;
-        }
-        let col = (x / cell_w) as u32;
-        if col >= LAUNCHER_COLS {
-            return None;
-        }
-        let row = ((y - self.launcher_origin_y()) / LAUNCHER_CELL_H) as i32;
-        if row < 0 {
-            return None;
-        }
-        let idx = (row as u32 * LAUNCHER_COLS + col) as usize;
-        if idx < self.installed.len() {
-            Some(idx)
-        } else {
-            None
-        }
+    /// Home entry under (`x`, `y`) on the current page, resolved
+    /// through the same `HomeLayout` the renderer drew with.
+    fn home_hit(&mut self, x: f32, y: f32) -> Option<gfx::home::HomeItem> {
+        let layout = gfx::home::HomeLayout::compute(self.width as f32, self.height as f32);
+        let items = self.home_items();
+        let (page, offset) = home::clamp_home_page(&layout, items.len(), self.apps.home_page);
+        self.apps.home_page = page;
+        let index = layout.hit_test(x, y, items.len().saturating_sub(offset))?;
+        items.into_iter().nth(offset + index)
     }
 
     pub fn swipe(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Option<NavAction>> {
@@ -2296,6 +2913,26 @@ impl<W: Write> DeviceSession<W> {
             self.press_back()?;
             return Ok(Some(NavAction::Back));
         }
+        // Horizontal swipe on Home → next/previous home page, so
+        // entries beyond the first page (including installed APKs on
+        // small screens) stay reachable from the grid itself.
+        if self.launcher_mode
+            && !self.show_recents
+            && !self.apps.drawer_open
+            && dx.abs() > 70.0
+            && dx.abs() > dy.abs() * 1.5
+        {
+            let layout = gfx::home::HomeLayout::compute(w, h);
+            let count = self.home_items().len();
+            let pages = home::home_page_count(&layout, count);
+            let (page, _) = home::clamp_home_page(&layout, count, self.apps.home_page);
+            self.apps.home_page = if dx < 0.0 {
+                (page + 1).min(pages - 1)
+            } else {
+                page.saturating_sub(1)
+            };
+            return Ok(None);
+        }
         // Bottom edge swipe up → Home / Recents
         if y0 > h - 48.0 && dy < -36.0 {
             if dy < -120.0 {
@@ -2307,10 +2944,20 @@ impl<W: Write> DeviceSession<W> {
         }
         // Swipe up on Home → App Drawer!
         if self.launcher_mode && dy < -70.0 {
-            self.apps.drawer_open = true;
-            self.apps.drawer_scroll = 0.0;
-            self.anim.drawer_slide = Some(Transition::start(220, self.sensors.slow_animations));
+            self.open_drawer();
             return Ok(None);
+        }
+        // No shell gesture claimed it: the swipe belongs to the app
+        // as a full down/move/up stream with interpolated positions
+        // and timestamps (previously it was dropped entirely).
+        if self.app_foreground() {
+            let distance = dx.hypot(dy);
+            let (duration, steps) = swipe_timing(distance);
+            let start = self.now_ms();
+            let events = synthesize_swipe(x0, y0, x1, y1, start, duration, steps);
+            let _ = self.touch.feed(TouchAction::Down, x0, y0, start);
+            let _ = self.touch.feed(TouchAction::Up, x1, y1, start + duration);
+            self.dispatch_touch_stream(events)?;
         }
         Ok(None)
     }
@@ -2859,49 +3506,33 @@ impl<W: Write> DeviceSession<W> {
                     return Ok(None);
                 }
             }
-            // Phone Search pill
-            let dock_y = h - DOCK_H - 14.0;
-            if w < 600.0 && y >= dock_y - 50.0 && y < dock_y - 8.0 {
+            // Search pill, dock, and grid all hit-test through the
+            // same HomeLayout the renderer drew with.
+            let layout = gfx::home::HomeLayout::compute(w, h);
+            if w < 600.0 && layout.search.contains(x, y) {
                 self.apps.search_active = true;
                 return Ok(None);
             }
             self.apps.search_active = false;
-
-            // Phone Dock (Camera / Files / Settings / About)
-            if w < 600.0 && y >= dock_y && y <= h - 10.0 {
-                let dock_margin = 14.0;
-                let dock_w = w - dock_margin * 2.0;
-                if x >= dock_margin && x <= dock_margin + dock_w {
-                    match ((x - dock_margin) / (dock_w / 4.0)) as usize {
-                        0 => self.open_camera(),
-                        1 => self.open_files(),
-                        2 => self.open_settings(),
-                        _ => self.open_about(),
-                    }
+            if w < 600.0 {
+                if let Some(slot) = layout.dock_hit(x, y) {
+                    let target =
+                        home::BUILTIN_HOME_APPS[home::DOCK_HOME_INDICES[slot as usize]].target_id;
+                    self.open_target_id(target);
                     return Ok(None);
                 }
             }
-            // Home built-in grid (when no user APKs installed)
-            let g_cols: usize = if w > h { 4 } else { LAUNCHER_COLS as usize };
-            let grid_top = if w > h { 98.0 } else { 116.0 };
-            if self.installed.is_empty() && y >= grid_top && y < grid_top + 290.0 {
-                let col = (x / (w / g_cols as f32).max(1.0)) as usize;
-                let row = ((y - grid_top) / 96.0) as usize;
-                match row * g_cols + col {
-                    0 => self.open_clock(),
-                    1 => self.open_calc(),
-                    2 => self.open_notes(),
-                    3 => self.open_gallery(),
-                    4 => self.open_phone(),
-                    5 => self.open_messages(),
-                    6 => self.open_browser(),
-                    _ => {}
+            if let Some(item) = self.home_hit(x, y) {
+                match item.kind {
+                    gfx::home::HomeItemKind::Builtin => {
+                        let target = home::BUILTIN_HOME_APPS[item.source_index].target_id;
+                        self.open_target_id(target);
+                    }
+                    gfx::home::HomeItemKind::Installed => {
+                        let bytes = self.installed[item.source_index].apk_bytes.clone();
+                        self.launch_apk(bytes)?;
+                    }
                 }
-                return Ok(None);
-            }
-            if let Some(idx) = self.launcher_hit(x, y) {
-                let bytes = self.installed[idx].apk_bytes.clone();
-                self.launch_apk(bytes)?;
             }
             return Ok(None);
         }
@@ -2909,34 +3540,13 @@ impl<W: Write> DeviceSession<W> {
         if y >= h - NAV_BAR_H {
             return self.handle_nav_bar_tap(x, w);
         }
-        if let Some(act_h) = self.activity_handle {
-            let act = self.vm.get_root(act_h);
-            if let Some(vm::Value::Ref(view_ref)) = self.vm.get_field_by_name(act, "contentView") {
-                if view_ref != 0 {
-                    let view_h = self.vm.pin_root(view_ref);
-                    for action in [0i32, 1i32] {
-                        let ev = self.vm.call_static(
-                            "Landroid/view/MotionEvent;",
-                            "obtain",
-                            "(IFF)Landroid/view/MotionEvent;",
-                            &[
-                                vm::Value::Int(action),
-                                vm::Value::Int(x.to_bits() as i32),
-                                vm::Value::Int(y.to_bits() as i32),
-                            ],
-                        )?;
-                        let Some(ev) = ev else { continue };
-                        let view = vm::Value::Ref(self.vm.get_root(view_h));
-                        self.vm.call_virtual(
-                            view,
-                            "dispatchTouchEvent",
-                            "(Landroid/view/MotionEvent;)Z",
-                            &[view, ev],
-                        )?;
-                    }
-                    self.vm.unpin_root(view_h);
-                }
-            }
+        if self.app_foreground() {
+            // A tap is a short down/up stream (~60 ms) delivered to
+            // the activity, not an instantaneous synthetic click.
+            let start = self.now_ms();
+            let mut events = self.touch.feed(TouchAction::Down, x, y, start);
+            events.extend(self.touch.feed(TouchAction::Up, x, y, start + 60));
+            self.dispatch_touch_stream(events)?;
         }
         Ok(None)
     }
@@ -2997,25 +3607,34 @@ impl<W: Write> DeviceSession<W> {
             self.show_recents = false;
             return Ok(());
         }
-        if let Some(act_h) = self.activity_handle {
-            let act = self.vm.get_root(act_h);
-            self.vm.call_virtual(
-                vm::Value::Ref(act),
-                "onBackPressed",
-                "()V",
-                &[vm::Value::Ref(act)],
-            )?;
-            if self.vm.consume_activity_finished() {
-                self.vm.unpin_root(act_h);
-                self.activity_handle = None;
-                self.activity_class = None;
-                self.launcher_mode = true;
+        if self.activity_handle.is_some() {
+            // Back is a KEYCODE_BACK down/up pair; the framework
+            // Activity turns an unhandled BACK down into
+            // onBackPressed(). Framework dexes predating KeyEvent
+            // dispatch fall back to calling onBackPressed directly.
+            let now = self.now_ms();
+            let down = self.keys.down(keycode::BACK, 0, 0, now);
+            let delivered = self.dispatch_key_event(down)?;
+            if delivered.is_none() {
+                if let Some(act_h) = self.activity_handle {
+                    let act = vm::Value::Ref(self.vm.get_root(act_h));
+                    self.vm.call_virtual(act, "onBackPressed", "()V", &[act])?;
+                }
             }
+            if let Some(up) = self.keys.up(keycode::BACK, 0, now + 40) {
+                if self.activity_handle.is_some() {
+                    let _ = self.dispatch_key_event(up)?;
+                }
+            }
+            // finish() during back handling: pause/stop/destroy.
+            self.check_activity_finished();
         }
         Ok(())
     }
 
     pub fn press_home(&mut self) {
+        self.apps.home_page = 0;
+        self.background_activity();
         self.capture_current_recent();
         self.system_screen = SystemScreen::None;
         self.webcam = None;
@@ -3029,6 +3648,7 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn show_recents(&mut self) {
+        self.background_activity();
         self.capture_current_recent();
         self.system_screen = SystemScreen::None;
         self.webcam = None;

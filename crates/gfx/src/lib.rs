@@ -10,7 +10,9 @@
 
 use std::sync::OnceLock;
 
+pub mod chrome;
 pub mod gles;
+pub mod home;
 pub mod present;
 #[cfg(target_os = "windows")]
 pub mod present_gdi;

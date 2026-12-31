@@ -1,61 +1,144 @@
-//! JNI harness `.so` integration test (Fase 5, Linux x86_64 only).
+//! JNI harness `.so` integration test (Phase 5, Linux only).
 //!
-//! Builds/uses a pre-built `libjni_harness.so`, loads it into the
-//! `NativeExecutor`, maps its segments, and calls `JNI_OnLoad` through a
-//! minimal JavaVM stub.  Verifies the end-to-end native execution path.
+//! Builds `libjni_harness.so` from `examples/fase5/jni-harness/jni_harness.c`
+//! with `-Wall -Wextra -Werror -nostdlib -fno-stack-protector` (the
+//! harness calls no libc functions, and a freestanding build keeps host
+//! runtime symbols the custom loader cannot resolve out of the `.so`),
+//! loads it into the `NativeExecutor`, maps
+//! its segments, and calls `JNI_OnLoad` through a minimal JavaVM stub.
+//! Verifies the end-to-end native execution path.
 //!
-//! The `.so` must be built before running:
-//!   ./examples/fase5/jni-harness/build.sh target/debug
-//!   cargo test -p ndk --test jni_harness
+//! The build is self-contained: paths are resolved from
+//! `CARGO_MANIFEST_DIR` (never the process working directory), the `.so`
+//! is written to a per-process temporary directory, and it is built once
+//! per test binary so parallel tests cannot race on the same output file.
+//! Set `NYAWIT_JNI_HARNESS_SO` to test a specific prebuilt `.so` instead.
+//! A prebuilt `target/debug/libjni_harness.so` (for example from
+//! `./examples/fase5/jni-harness/build.sh target/debug`) is only used as
+//! a fallback when the harness source or a C compiler is unavailable; a
+//! compiler failure is reported, never masked by a stale prebuilt copy.
 
 #![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ndk::execute::NativeExecutor;
 use ndk::loader::load_named_libs;
 
 const JNI_VERSION_1_6: i32 = 0x00010006;
 
-fn harness_so_path() -> std::path::PathBuf {
-    // CI builds to target/debug/libjni_harness.so
-    let candidates = [
-        std::path::PathBuf::from("target/debug/libjni_harness.so"),
-        std::path::PathBuf::from("../target/debug/libjni_harness.so"),
-        std::path::PathBuf::from("../../target/debug/libjni_harness.so"),
-        std::env::var_os("NYAWIT_JNI_HARNESS_SO")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default(),
-    ];
-    for c in &candidates {
-        if c.is_file() {
-            return c.clone();
-        }
+fn harness_so_path() -> PathBuf {
+    static HARNESS_SO: OnceLock<PathBuf> = OnceLock::new();
+    HARNESS_SO.get_or_init(build_or_find_harness_so).clone()
+}
+
+fn build_or_find_harness_so() -> PathBuf {
+    if let Some(path) = std::env::var_os("NYAWIT_JNI_HARNESS_SO") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "NYAWIT_JNI_HARNESS_SO={} is not a file",
+            path.display()
+        );
+        return path;
     }
-    // On Linux, build the harness on the fly so the test is self-contained
-    // (no manual build step required).  Prefers cc, falls back to clang.
-    if cfg!(target_os = "linux") {
-        let out = std::path::PathBuf::from("target/debug/libjni_harness.so");
-        let dir = std::path::PathBuf::from("../../examples/fase5/jni-harness");
-        let src = dir.join("jni_harness.c");
-        if src.is_file() {
-            for cc in ["cc", "clang"] {
-                let built = std::process::Command::new(cc)
-                    .args(["-std=c99", "-shared", "-fPIC", "-O2", "-Wall", "-I"])
-                    .arg(&dir)
-                    .args(["-o"])
-                    .arg(&out)
-                    .arg(&src)
-                    .status();
-                if let Ok(s) = built {
-                    if s.success() && out.is_file() {
-                        return out;
-                    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let harness_dir = manifest_dir.join("../../examples/fase5/jni-harness");
+    let source = harness_dir.join("jni_harness.c");
+    let prebuilt = manifest_dir.join("../../target/debug/libjni_harness.so");
+
+    if source.is_file() {
+        match build_harness(&source, &harness_dir) {
+            Ok(path) => return path,
+            Err(failure) if failure.compiler_ran => {
+                panic!(
+                    "building {} failed:\n{}",
+                    source.display(),
+                    failure.diagnostics
+                );
+            }
+            Err(failure) => {
+                if prebuilt.is_file() {
+                    return prebuilt;
                 }
+                panic!(
+                    "no C compiler available to build {} and no prebuilt copy at {}:\n{}",
+                    source.display(),
+                    prebuilt.display(),
+                    failure.diagnostics
+                );
             }
         }
     }
+
+    if prebuilt.is_file() {
+        return prebuilt;
+    }
     panic!(
-        "libjni_harness.so not found and could not be built; build it first:\n  ./examples/fase5/jni-harness/build.sh target/debug"
+        "harness source not found at {} and no prebuilt copy at {};\nbuild it first:\n  ./examples/fase5/jni-harness/build.sh target/debug",
+        source.display(),
+        prebuilt.display()
     );
+}
+
+struct BuildFailure {
+    /// True when a compiler ran and rejected the source; false when no
+    /// compiler could be started at all.
+    compiler_ran: bool,
+    diagnostics: String,
+}
+
+fn build_harness(source: &Path, harness_dir: &Path) -> Result<PathBuf, BuildFailure> {
+    let out_dir =
+        std::env::temp_dir().join(format!("nya-droid-jni-harness-{}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).map_err(|err| BuildFailure {
+        compiler_ran: false,
+        diagnostics: format!("create {}: {err}", out_dir.display()),
+    })?;
+    let out = out_dir.join("libjni_harness.so");
+
+    let mut compiler_ran = false;
+    let mut diagnostics = String::new();
+    for cc in ["cc", "clang", "gcc"] {
+        let output = std::process::Command::new(cc)
+            .args([
+                "-std=c99",
+                "-shared",
+                "-fPIC",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-nostdlib",
+                "-fno-stack-protector",
+                "-I",
+            ])
+            .arg(harness_dir)
+            .arg("-o")
+            .arg(&out)
+            .arg(source)
+            .output();
+        match output {
+            Ok(output) if output.status.success() && out.is_file() => return Ok(out),
+            Ok(output) => {
+                compiler_ran = true;
+                diagnostics.push_str(&format!(
+                    "{cc} exited with {}:\n{}\n",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            Err(err) => {
+                diagnostics.push_str(&format!("{cc}: {err}\n"));
+            }
+        }
+    }
+    Err(BuildFailure {
+        compiler_ran,
+        diagnostics,
+    })
 }
 
 #[test]

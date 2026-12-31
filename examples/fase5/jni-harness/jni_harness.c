@@ -1,9 +1,11 @@
-/* Clean-room JNI harness .so source (Fase 5 groundwork).
+/* Clean-room JNI harness .so source (Phase 5 groundwork).
  *
  * Exports JNI_OnLoad (returns JNI_VERSION_1_6) and a native method
  * Java_NativeApp_add that adds two ints.  Compiled on Linux CI as
  * libjni_harness.so and loaded by the NDK executor test.
  */
+
+#include <stddef.h>
 
 #include "jni_minimal.h"
 

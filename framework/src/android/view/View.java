@@ -15,6 +15,14 @@ public class View {
         void onClick(View v);
     }
 
+    public interface OnTouchListener {
+        boolean onTouch(View v, MotionEvent event);
+    }
+
+    public interface OnKeyListener {
+        boolean onKey(View v, int keyCode, KeyEvent event);
+    }
+
     public static class MeasureSpec {
         public static final int UNSPECIFIED = 0;
         public static final int EXACTLY = 1;
@@ -61,7 +69,10 @@ public class View {
     private ViewGroup parent;
     private int backgroundColor;
     private boolean clickable;
+    private boolean pressed;
     private OnClickListener onClickListener;
+    private OnTouchListener onTouchListener;
+    private OnKeyListener onKeyListener;
 
     public View(Context context) {
         this.context = context;
@@ -205,11 +216,76 @@ public class View {
     }
 
     public boolean dispatchTouchEvent(MotionEvent event) {
+        if (onTouchListener != null && onTouchListener.onTouch(this, event)) {
+            return true;
+        }
         return onTouchEvent(event);
     }
 
+    /** Default touch handling: a clickable view consumes the whole
+     *  stream, tracks pressed state, and fires performClick() on an
+     *  ACTION_UP that lands inside its bounds. ACTION_CANCEL clears
+     *  the press without clicking. */
     public boolean onTouchEvent(MotionEvent event) {
-        return clickable;
+        if (!clickable && onClickListener == null) {
+            return false;
+        }
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                pressed = true;
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                pressed = event.getX() >= 0 && event.getY() >= 0
+                        && event.getX() < getWidth() && event.getY() < getHeight();
+                return true;
+            case MotionEvent.ACTION_UP:
+                boolean wasPressed = pressed;
+                pressed = false;
+                if (wasPressed) {
+                    performClick();
+                }
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                pressed = false;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public boolean isPressed() {
+        return pressed;
+    }
+
+    public void setPressed(boolean pressed) {
+        this.pressed = pressed;
+    }
+
+    public void setOnTouchListener(OnTouchListener listener) {
+        this.onTouchListener = listener;
+    }
+
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (onKeyListener != null
+                && onKeyListener.onKey(this, event.getKeyCode(), event)) {
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            return onKeyDown(event.getKeyCode(), event);
+        }
+        return onKeyUp(event.getKeyCode(), event);
+    }
+
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        return false;
+    }
+
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        return false;
+    }
+
+    public void setOnKeyListener(OnKeyListener listener) {
+        this.onKeyListener = listener;
     }
 
     public boolean performClick() {

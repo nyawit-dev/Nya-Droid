@@ -68,22 +68,60 @@ public class ViewGroup extends View {
         }
     }
 
+    /** Child that consumed ACTION_DOWN; it keeps receiving the rest
+     *  of the stream (MOVE/UP/CANCEL) even outside its bounds, like
+     *  Android's touch target. */
+    private View touchTarget;
+
+    public boolean onInterceptTouchEvent(MotionEvent event) {
+        return false;
+    }
+
     public boolean dispatchTouchEvent(MotionEvent event) {
-        float x = event.getX();
-        float y = event.getY();
-        for (int i = children.size() - 1; i >= 0; i--) {
-            View child = children.get(i);
-            if (child.getVisibility() != VISIBLE) {
-                continue;
-            }
-            int cx = (int) x - child.getLeft();
-            int cy = (int) y - child.getTop();
-            if (cx >= 0 && cy >= 0 && cx < child.getWidth() && cy < child.getHeight()) {
-                if (child.dispatchTouchEvent(MotionEvent.obtain(event.getActionMasked(), cx, cy))) {
-                    return true;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchTarget = null;
+            if (!onInterceptTouchEvent(event)) {
+                for (int i = children.size() - 1; i >= 0; i--) {
+                    View child = children.get(i);
+                    if (child.getVisibility() != VISIBLE) {
+                        continue;
+                    }
+                    float cx = event.getX() - child.getLeft();
+                    float cy = event.getY() - child.getTop();
+                    if (cx >= 0 && cy >= 0
+                            && cx < child.getWidth() && cy < child.getHeight()
+                            && child.dispatchTouchEvent(event.offsetBy(
+                                    -child.getLeft(), -child.getTop()))) {
+                        touchTarget = child;
+                        return true;
+                    }
                 }
             }
+            return super.dispatchTouchEvent(event);
+        }
+        if (touchTarget != null) {
+            View target = touchTarget;
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                touchTarget = null;
+            }
+            return target.dispatchTouchEvent(
+                    event.offsetBy(-target.getLeft(), -target.getTop()));
         }
         return super.dispatchTouchEvent(event);
+    }
+
+    /** No focus model yet: offer the key to children topmost-first,
+     *  then to this group's own listener/onKeyDown/onKeyUp. */
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        for (int i = children.size() - 1; i >= 0; i--) {
+            View child = children.get(i);
+            if (child.getVisibility() == VISIBLE
+                    && child.dispatchKeyEvent(event)) {
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 }

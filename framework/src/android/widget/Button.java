@@ -2,7 +2,6 @@ package android.widget;
 
 import android.content.Context;
 import android.util.AttributeSet;
-import android.view.MotionEvent;
 
 public class Button extends TextView {
     public Button(Context context) {
@@ -17,18 +16,6 @@ public class Button extends TextView {
         setClickable(true);
     }
 
-    public boolean onTouchEvent(MotionEvent event) {
-        if (!isClickable()) {
-            return false;
-        }
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-            return true;
-        }
-        if (action == MotionEvent.ACTION_UP) {
-            performClick();
-            return true;
-        }
-        return super.onTouchEvent(event);
-    }
+    // Touch stream handling (pressed state, click on ACTION_UP inside
+    // bounds, cancel) is inherited from View.onTouchEvent.
 }
