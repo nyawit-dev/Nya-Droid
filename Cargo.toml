@@ -4,6 +4,11 @@ members = ["crates/dex", "crates/vm", "crates/nyctl", "crates/apk", "crates/gfx"
 default-members = ["crates/nyctl"]
 exclude = ["crates/dex/fuzz"]
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"

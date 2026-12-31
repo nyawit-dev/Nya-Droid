@@ -1,11 +1,13 @@
-//! Home-screen entries: the built-in apps plus pinned shortcuts to
-//! surfaces that already exist in the shell (Clock tabs, Settings
-//! pages, shade, drawer, recents). Every entry opens or does something
+//! Home-screen entries: the genuine AOSP system apps, which are what
+//! a stock launcher shows on Home and in the drawer. The same registry
+//! also holds internal shortcut routes (Clock tabs, Settings pages,
+//! shade, recents) — those are surfaces inside a parent app, not apps,
+//! so they never appear as icons. Every entry opens or does something
 //! real; there are no decorative fake apps. Geometry, merging with
 //! installed APKs, drawing, and hit-testing all come from
 //! [`gfx::home`] so the renderer and the tap handler share one layout.
 
-use gfx::home::{merge_home_items, HomeItem, HomeLayout};
+use gfx::home::{HomeItem, HomeItemKind, HomeLayout};
 
 /// One built-in home entry. `kind` selects the vector glyph drawn by
 /// `render_apps::draw_app_glyph` (unknown kinds fall back to the
@@ -28,14 +30,15 @@ const fn app(label: &'static str, color: u32, kind: u8, target_id: &'static str)
     }
 }
 
-/// Built-in home entries in display order: the eleven system apps
-/// first, then shortcuts grouped by the surface they open. Thirty
-/// entries fill six rows on a five-column phone home screen, and
-/// installed APKs are appended after them by [`home_items`].
+/// Built-in registry: the AOSP apps first, then the non-app entries
+/// (Notes, About) whose surfaces are reached from elsewhere, then
+/// shortcut routes grouped by the surface they open. Home and the app
+/// drawer list only [`HOME_APP_INDICES`], exactly like a stock AOSP
+/// launcher; installed APKs are appended after them by [`home_items`].
 pub const BUILTIN_HOME_APPS: [BuiltinHomeApp; 30] = [
     // System apps.
     app("Clock", 0xFF0EA5E9, 3, "sys:clock"),
-    app("Calc", 0xFF14B8A6, 4, "sys:calc"),
+    app("Calculator", 0xFF14B8A6, 4, "sys:calc"),
     app("Notes", 0xFFEAB308, 8, "sys:notes"),
     app("Gallery", 0xFF0284C7, 7, "sys:gallery"),
     app("Phone", 0xFF22C55E, 11, "sys:phone"),
@@ -71,17 +74,46 @@ pub const BUILTIN_HOME_APPS: [BuiltinHomeApp; 30] = [
     app("History", 0xFF059669, 10, "sys:history"),
 ];
 
-/// Dock slots as indices into [`BUILTIN_HOME_APPS`]:
-/// Camera, Files, Settings, About.
-pub const DOCK_HOME_INDICES: [usize; 4] = [7, 8, 9, 10];
+/// Registry indices of the genuine AOSP apps shown on Home and in the
+/// app drawer, in display order: Clock, Calculator, Gallery, Phone,
+/// Messages, Browser, Camera, Files, Settings. Everything else in the
+/// registry (Notes, About, Weather, Clock tabs, Settings pages, shell
+/// shortcuts) is a route to a surface inside one of these apps or the
+/// system shade — stock Android never lists those as apps, so neither
+/// do we. (AOSP Calendar/Contacts have no screen in this engine yet,
+/// so they are not invented here.)
+pub const HOME_APP_INDICES: [usize; 9] = [0, 1, 3, 4, 5, 6, 7, 8, 9];
 
-/// Merge the built-in entries with installed-app labels into home
-/// order. Built-ins are always present; installing an APK appends it
-/// after them instead of replacing the grid.
+/// Dock (hotseat) slots as indices into [`BUILTIN_HOME_APPS`], the
+/// stock AOSP set: Phone, Messages, Browser, Camera.
+pub const DOCK_HOME_INDICES: [usize; 4] = [4, 5, 6, 7];
+
+/// Home order: the AOSP apps first — keyed by registry index so taps
+/// map straight back into [`BUILTIN_HOME_APPS`] — then installed APKs
+/// in install order. Installing an APK never removes a built-in icon,
+/// and duplicate installed labels collapse to the first occurrence.
 pub fn home_items(installed_labels: &[String]) -> Vec<HomeItem> {
-    let builtin: Vec<&str> = BUILTIN_HOME_APPS.iter().map(|a| a.label).collect();
-    let installed: Vec<&str> = installed_labels.iter().map(String::as_str).collect();
-    merge_home_items(&builtin, &installed)
+    let mut items: Vec<HomeItem> = HOME_APP_INDICES
+        .iter()
+        .map(|&i| HomeItem {
+            label: BUILTIN_HOME_APPS[i].label.to_string(),
+            kind: HomeItemKind::Builtin,
+            source_index: i,
+        })
+        .collect();
+    for (i, label) in installed_labels.iter().enumerate() {
+        let duplicate = items
+            .iter()
+            .any(|it| it.kind == HomeItemKind::Installed && &it.label == label);
+        if !duplicate {
+            items.push(HomeItem {
+                label: label.clone(),
+                kind: HomeItemKind::Installed,
+                source_index: i,
+            });
+        }
+    }
+    items
 }
 
 /// Number of home pages needed for `item_count` items at this layout
@@ -123,31 +155,41 @@ mod tests {
             .iter()
             .map(|&i| BUILTIN_HOME_APPS[i].label)
             .collect();
-        assert_eq!(labels, ["Camera", "Files", "Settings", "About"]);
+        assert_eq!(labels, ["Phone", "Messages", "Browser", "Camera"]);
     }
 
     #[test]
-    fn home_is_full_on_a_phone_and_builtins_survive_installs() {
-        // Pixel 7 logical size: five columns, six rows of built-ins.
+    fn home_shows_only_aosp_apps_and_builtins_survive_installs() {
+        // Pixel 7 logical size: five columns.
         let layout = HomeLayout::compute(412.0, 915.0);
         assert_eq!(layout.columns, 5);
         let items = home_items(&["Nyawit Music".to_string(), "Game".to_string()]);
-        assert_eq!(items.len(), BUILTIN_HOME_APPS.len() + 2);
-        // Every built-in is still there, in order, before the APKs.
-        for (i, builtin) in BUILTIN_HOME_APPS.iter().enumerate() {
-            assert_eq!(items[i].label, builtin.label);
-            assert_eq!(items[i].kind, HomeItemKind::Builtin);
-            assert_eq!(items[i].source_index, i);
+        assert_eq!(items.len(), HOME_APP_INDICES.len() + 2);
+        // Every AOSP app is still there, in display order keyed by its
+        // registry index, before the installed APKs.
+        for (pos, &idx) in HOME_APP_INDICES.iter().enumerate() {
+            assert_eq!(items[pos].label, BUILTIN_HOME_APPS[idx].label);
+            assert_eq!(items[pos].kind, HomeItemKind::Builtin);
+            assert_eq!(items[pos].source_index, idx);
         }
-        assert_eq!(items[BUILTIN_HOME_APPS.len()].kind, HomeItemKind::Installed);
-        // Built-ins alone occupy at least six visible rows.
-        assert!(BUILTIN_HOME_APPS.len() >= layout.columns as usize * 6);
+        assert_eq!(
+            items[HOME_APP_INDICES.len()].kind,
+            HomeItemKind::Installed
+        );
+        // Non-app routes and non-AOSP entries never appear as icons:
+        // they are surfaces inside a parent app, not apps.
+        for label in ["Notes", "About", "Weather", "Alarms", "All Apps"] {
+            assert!(
+                !items.iter().any(|i| i.label == label),
+                "{label} must not be a home icon"
+            );
+        }
         assert_eq!(home_page_count(&layout, items.len()), 1);
     }
 
     #[test]
     fn small_screens_page_instead_of_dropping_items() {
-        let layout = HomeLayout::compute(360.0, 640.0);
+        let layout = HomeLayout::compute(360.0, 480.0);
         let items = home_items(&["Game".to_string()]);
         assert!(home_page_count(&layout, items.len()) >= 2);
         // Out-of-range pages clamp to the last page, whose slice still

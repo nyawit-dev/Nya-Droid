@@ -143,6 +143,34 @@ pub fn contrast_ratio(a: u32, b: u32) -> f32 {
 pub const TOOLBAR_H: f32 = 36.0;
 /// Desk margin kept around the bezel inside the window.
 pub const DESK_MARGIN: f32 = 12.0;
+/// Width of the floating Android Emulator side control rail.
+pub const SIDE_RAIL_W: f32 = 38.0;
+
+/// Floating side-rail emulator hardware/navigation actions (Android Emulator style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideAction {
+    Power,
+    VolumeUp,
+    VolumeDown,
+    Rotate,
+    Screenshot,
+    Back,
+    Home,
+    Recents,
+}
+
+impl SideAction {
+    pub const ALL: [SideAction; 8] = [
+        SideAction::Power,
+        SideAction::VolumeUp,
+        SideAction::VolumeDown,
+        SideAction::Rotate,
+        SideAction::Screenshot,
+        SideAction::Back,
+        SideAction::Home,
+        SideAction::Recents,
+    ];
+}
 
 /// Bezel thickness proportional to screen width: slim on phones,
 /// slightly sturdier on tablets, never the old flat 16px slab.
@@ -150,9 +178,11 @@ pub fn bezel_thickness(screen_w: f32) -> f32 {
     (screen_w * 0.028).clamp(6.0, 12.0)
 }
 
-/// Screen corner radius proportional to screen width.
+/// Screen corner radius proportional to screen width. Sized like a
+/// modern phone slab (Pixel/iPhone class) rather than a small tablet
+/// radius, so the framed device reads as a handset at a glance.
 pub fn screen_corner_radius(screen_w: f32) -> f32 {
-    (screen_w * 0.055).clamp(14.0, 30.0)
+    (screen_w * 0.085).clamp(16.0, 40.0)
 }
 
 /// Punch-hole radius proportional to screen width.
@@ -314,6 +344,63 @@ impl ChromeLayout {
         )
     }
 
+    /// Window size with extra desk margin reserved for the floating emulator
+    /// side rail beside the device bezel.
+    pub fn window_size_with_rail(dev_w: f32, dev_h: f32, zoom: f32, show_bezel: bool) -> (f32, f32) {
+        let (w, h) = Self::window_size_for(dev_w, dev_h, zoom, show_bezel);
+        // Double the extra width so centered bezel keeps symmetric room for the rail.
+        (w + (SIDE_RAIL_W + 20.0) * 2.0, h)
+    }
+
+    /// Floating side-rail panel rectangle beside the bezel, or `None` when
+    /// the window lacks room so the rail never overlaps the guest screen.
+    pub fn side_rail_rect(&self) -> Option<ChromeRect> {
+        let bezel_right = self.bezel.x + self.bezel.w;
+        let room = self.win_w - bezel_right;
+        if room < SIDE_RAIL_W + 14.0 {
+            return None;
+        }
+        let btn_h = 30.0;
+        let gap = 4.0;
+        let pad = 6.0;
+        let sep_extra = 8.0; // separator between hardware keys & nav keys
+        let rail_h = pad * 2.0
+            + SideAction::ALL.len() as f32 * btn_h
+            + (SideAction::ALL.len() - 1) as f32 * gap
+            + sep_extra;
+        let rail_x = (bezel_right + 12.0).min(self.win_w - SIDE_RAIL_W - 8.0);
+        let rail_y = (self.bezel.y + (self.bezel.h - rail_h) * 0.5)
+            .max(TOOLBAR_H + 8.0)
+            .min((self.win_h - rail_h - 8.0).max(TOOLBAR_H + 8.0));
+        Some(ChromeRect {
+            x: rail_x,
+            y: rail_y,
+            w: SIDE_RAIL_W,
+            h: rail_h,
+        })
+    }
+
+    /// Button rectangle for `action` inside the floating side rail.
+    pub fn side_rail_button(&self, action: SideAction) -> Option<ChromeRect> {
+        let rail = self.side_rail_rect()?;
+        let idx = SideAction::ALL.iter().position(|a| *a == action)?;
+        let sep_extra = if idx >= 5 { 8.0 } else { 0.0 };
+        Some(ChromeRect {
+            x: rail.x + 4.0,
+            y: rail.y + 6.0 + idx as f32 * 34.0 + sep_extra,
+            w: rail.w - 8.0,
+            h: 30.0,
+        })
+    }
+
+    /// Side-rail action at window point `(x, y)`, if any.
+    pub fn side_rail_hit(&self, x: f32, y: f32) -> Option<SideAction> {
+        SideAction::ALL.into_iter().find(|action| {
+            self.side_rail_button(*action)
+                .is_some_and(|r| r.contains(x, y))
+        })
+    }
+
     /// Icon-button rectangle for `action` in the toolbar (right-aligned
     /// cluster, 30x26 buttons with 2px gaps — icons, not text pills).
     pub fn toolbar_button(&self, action: ToolbarAction) -> ChromeRect {
@@ -457,6 +544,82 @@ pub fn draw_toolbar_icon(
             fb.draw_line(cx - 3.0, cy - 5.0, cx - 1.5, cy - 7.5, s, color);
             fb.draw_line(cx - 1.5, cy - 7.5, cx + 2.5, cy - 7.5, s, color);
             fb.draw_line(cx + 2.5, cy - 7.5, cx + 4.0, cy - 5.0, s, color);
+        }
+    }
+}
+
+/// Draw the floating Android Emulator side control rail beside the bezel.
+/// Automatically skipped when the window is too narrow to avoid overlap.
+pub fn draw_side_rail(
+    fb: &mut Framebuffer,
+    layout: &ChromeLayout,
+    theme: ChromeTheme,
+    hover: Option<SideAction>,
+) {
+    let Some(rail) = layout.side_rail_rect() else {
+        return;
+    };
+    let p = theme.palette();
+    fb.fill_round_rect_alpha(rail.x + 1.0, rail.y + 3.0, rail.w, rail.h, 12.0, p.shadow);
+    fb.fill_round_rect(rail.x, rail.y, rail.w, rail.h, 12.0, p.panel);
+    fb.stroke_round_rect(rail.x, rail.y, rail.w, rail.h, 12.0, 1.0, p.panel_border);
+
+    // Subtle divider between hardware buttons (Power..Screenshot) and nav keys (Back..Recents).
+    if let Some(first_nav) = layout.side_rail_button(SideAction::Back) {
+        let sep_y = first_nav.y - 6.0;
+        fb.fill_rect(
+            rail.x + 8.0,
+            sep_y,
+            rail.x + rail.w - 8.0,
+            sep_y + 1.0,
+            p.panel_border,
+        );
+    }
+
+    for action in SideAction::ALL {
+        let Some(rect) = layout.side_rail_button(action) else {
+            continue;
+        };
+        if hover == Some(action) {
+            fb.fill_round_rect(rect.x, rect.y, rect.w, rect.h, 7.0, p.button_hover);
+        }
+        draw_side_icon(fb, action, rect.center_x(), rect.center_y(), p.text_primary);
+    }
+}
+
+fn draw_side_icon(fb: &mut Framebuffer, action: SideAction, cx: f32, cy: f32, color: u32) {
+    let s = 1.6;
+    match action {
+        SideAction::Power => {
+            fb.stroke_circle(cx, cy + 0.8, 5.6, s, color);
+            fb.draw_line(cx, cy - 6.4, cx, cy - 0.5, s + 0.2, color);
+        }
+        SideAction::VolumeUp => {
+            fb.fill_round_rect(cx - 6.5, cy - 2.4, 3.4, 4.8, 0.8, color);
+            fb.draw_line(cx - 3.0, cy - 2.4, cx + 0.8, cy - 5.5, s, color);
+            fb.draw_line(cx - 3.0, cy + 2.4, cx + 0.8, cy + 5.5, s, color);
+            fb.draw_line(cx + 0.8, cy - 5.5, cx + 0.8, cy + 5.5, s, color);
+            fb.draw_line(cx + 3.4, cy, cx + 7.6, cy, s, color);
+            fb.draw_line(cx + 5.5, cy - 2.1, cx + 5.5, cy + 2.1, s, color);
+        }
+        SideAction::VolumeDown => {
+            fb.fill_round_rect(cx - 6.5, cy - 2.4, 3.4, 4.8, 0.8, color);
+            fb.draw_line(cx - 3.0, cy - 2.4, cx + 0.8, cy - 5.5, s, color);
+            fb.draw_line(cx - 3.0, cy + 2.4, cx + 0.8, cy + 5.5, s, color);
+            fb.draw_line(cx + 0.8, cy - 5.5, cx + 0.8, cy + 5.5, s, color);
+            fb.draw_line(cx + 3.4, cy, cx + 7.6, cy, s, color);
+        }
+        SideAction::Rotate => draw_toolbar_icon(fb, ToolbarAction::Rotate, cx, cy, color),
+        SideAction::Screenshot => draw_toolbar_icon(fb, ToolbarAction::Screenshot, cx, cy, color),
+        SideAction::Back => {
+            fb.draw_line(cx + 3.5, cy - 5.5, cx - 3.5, cy, s + 0.1, color);
+            fb.draw_line(cx - 3.5, cy, cx + 3.5, cy + 5.5, s + 0.1, color);
+        }
+        SideAction::Home => {
+            fb.stroke_circle(cx, cy, 5.2, s + 0.1, color);
+        }
+        SideAction::Recents => {
+            fb.stroke_round_rect(cx - 4.8, cy - 4.8, 9.6, 9.6, 1.8, s + 0.1, color);
         }
     }
 }
@@ -1025,5 +1188,21 @@ mod tests {
         assert!(diff(&render(30), &render(31)) > 50);
         assert!(diff(&render(31), &render(35)) > 50);
         assert!(diff(&render(30), &render(35)) > 50);
+    }
+
+    #[test]
+    fn side_rail_fits_beside_bezel_without_overlap() {
+        let (w, h) = ChromeLayout::window_size_with_rail(412.0, 915.0, 0.72, true);
+        let lay = ChromeLayout::compute(w, h, 412.0, 915.0, true);
+        let rail = lay.side_rail_rect().expect("rail visible with rail window size");
+        assert!(rail.x >= lay.bezel.x + lay.bezel.w + 8.0);
+        assert!(rail.x + rail.w <= lay.win_w - 4.0);
+        for action in SideAction::ALL {
+            let btn = lay.side_rail_button(action).expect("button exists");
+            assert_eq!(lay.side_rail_hit(btn.center_x(), btn.center_y()), Some(action));
+        }
+        let mut fb = Framebuffer::new(w as u32, h as u32, 0xFF00_0000);
+        draw_side_rail(&mut fb, &lay, ChromeTheme::Dark, Some(SideAction::Power));
+        assert!(fb.count_pixels_not(0xFF00_0000) > 100);
     }
 }

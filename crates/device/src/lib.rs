@@ -2,10 +2,16 @@
 //!
 //! Each device instance lives in its own isolated directory:
 //!   `<root>/<slug>/`
-//!     `device.conf`     metadata (name, api_level, profile, width, height, dpi, ram_mb)
+//!     `device.conf`     hardware definition (name, api_level, profile, width, height, dpi, ram_mb)
+//!     `settings.conf`   runtime settings (engine-owned; absent until first save)
 //!     `apps/`           installed APK files
 //!     `data/`           per-device app data
 //!     `screenshots/`    captured screenshots
+//!
+//! The hardware definition (`device.conf`) is deliberately separate
+//! from runtime settings (`settings.conf`): definitions can be cloned
+//! to boot another simulator in parallel, while each booted device
+//! keeps its own settings, apps, and data.
 //!
 //! Uses a plain `key=value` format so the crate stays zero-dependency.
 
@@ -231,6 +237,26 @@ pub const DEVICE_PRESETS: &[DevicePreset] = &[
         camera: CameraCutout::Center,
     },
     DevicePreset {
+        name: "Galaxy S24",
+        width: 360,
+        height: 780,
+        dpi: 440,
+        ram_mb: 8192,
+        bezel_scale: 0.9,
+        corner_scale: 1.1,
+        camera: CameraCutout::Center,
+    },
+    DevicePreset {
+        name: "Pixel 9",
+        width: 411,
+        height: 892,
+        dpi: 460,
+        ram_mb: 12288,
+        bezel_scale: 0.85,
+        corner_scale: 1.2,
+        camera: CameraCutout::Center,
+    },
+    DevicePreset {
         name: "Pixel 9 Pro",
         width: 428,
         height: 952,
@@ -277,6 +303,21 @@ impl DeviceInstance {
 
     pub fn screenshots_dir(&self) -> PathBuf {
         self.dir.join("screenshots")
+    }
+
+    /// Load the device definition stored in `dir/device.conf`.
+    pub fn load_from_dir(dir: &Path) -> Result<Self> {
+        let text = fs::read_to_string(dir.join("device.conf"))?;
+        Self::parse_conf(dir, &text)
+    }
+
+    /// Persist this hardware definition to `dir/device.conf`,
+    /// creating the directory when needed. Runtime settings are not
+    /// part of the definition and are never written here.
+    pub fn save(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        fs::write(self.dir.join("device.conf"), self.format_conf())?;
+        Ok(())
     }
 
     fn format_conf(&self) -> String {
@@ -392,12 +433,28 @@ impl DeviceManager {
         api_level: u32,
         profile: DeviceProfile,
     ) -> Result<DeviceInstance> {
+        let (width, height, dpi, ram_mb) = profile.specs();
+        self.create_with_specs(name, api_level, profile, width, height, dpi, ram_mb)
+    }
+
+    /// Create a device with explicit hardware specs (used to clone a
+    /// running simulator's current device definition into a new
+    /// instance with fresh settings, for parallel boots).
+    pub fn create_with_specs(
+        &self,
+        name: &str,
+        api_level: u32,
+        profile: DeviceProfile,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        ram_mb: u32,
+    ) -> Result<DeviceInstance> {
         let (slug, dir) = self.device_dir(name)?;
         if dir.exists() {
             return Err(DeviceError::AlreadyExists(name.to_string()));
         }
         Self::ensure_subdirs(&dir)?;
-        let (width, height, dpi, ram_mb) = profile.specs();
         let inst = DeviceInstance {
             name: name.trim().to_string(),
             slug,
@@ -492,7 +549,9 @@ impl DeviceManager {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+/// Recursively copy a directory tree (used for device clones and
+/// per-run instance snapshots).
+pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -551,6 +610,52 @@ mod tests {
 
         let tab = mgr.create("Pad 33", 33, DeviceProfile::Tablet).unwrap();
         assert_eq!((tab.width, tab.height, tab.dpi), (800, 1280, 240));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_with_specs_and_load_from_dir_roundtrip() {
+        let root = temp_root("specs");
+        let mgr = DeviceManager::new(&root);
+        // Cloning a running device's hardware definition keeps its
+        // exact specs but starts with no settings file of its own.
+        let inst = mgr
+            .create_with_specs("Pixel 7 2", 34, DeviceProfile::Phablet, 412, 915, 420, 8192)
+            .unwrap();
+        assert_eq!(
+            (inst.width, inst.height, inst.dpi, inst.ram_mb, inst.api_level),
+            (412, 915, 420, 8192, 34)
+        );
+        assert!(inst.dir.join("device.conf").is_file());
+        assert!(!inst.dir.join("settings.conf").exists());
+
+        let loaded = DeviceInstance::load_from_dir(&inst.dir).unwrap();
+        assert_eq!(loaded.name, "Pixel 7 2");
+        assert_eq!((loaded.width, loaded.height), (412, 915));
+
+        // load_from_dir on a bare instance dir (standalone boot) has
+        // no definition yet; save() materializes one without
+        // touching any settings file.
+        let bare = root.join("bare");
+        assert!(DeviceInstance::load_from_dir(&bare).is_err());
+        let record = DeviceInstance {
+            name: "Pixel 7".to_string(),
+            slug: "pixel-7".to_string(),
+            api_level: 33,
+            profile: DeviceProfile::Phablet,
+            width: 412,
+            height: 915,
+            dpi: 420,
+            ram_mb: 8192,
+            dir: bare.clone(),
+        };
+        record.save().unwrap();
+        assert_eq!(
+            DeviceInstance::load_from_dir(&bare).unwrap().name,
+            "Pixel 7"
+        );
+        assert!(!bare.join("settings.conf").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

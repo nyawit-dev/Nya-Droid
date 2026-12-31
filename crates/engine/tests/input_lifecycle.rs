@@ -32,13 +32,13 @@ fn session_with_sample() -> engine::DeviceSession<Vec<u8>> {
     )
 }
 
-/// Launch the sample APK from its home-grid icon. Built-in entries
-/// come first in the merged grid, so on this 360x640 screen the
-/// installed app sits on the second home page: swipe there, then tap
-/// its cell center from the shared `HomeLayout` geometry.
+/// Launch the sample APK from its home-grid icon. The AOSP entries
+/// come first in the merged grid, then tap the installed app's cell
+/// center from the shared `HomeLayout` geometry (paging there first
+/// if the screen is too small to show it on page one).
 fn launch_sample_from_home(session: &mut engine::DeviceSession<Vec<u8>>) {
     let layout = gfx::home::HomeLayout::compute(360.0, 640.0);
-    let index = engine::home::BUILTIN_HOME_APPS.len();
+    let index = engine::home::HOME_APP_INDICES.len();
     let page = index / layout.visible_capacity();
     for _ in 0..page {
         session
@@ -126,6 +126,25 @@ fn touch_and_key_streams_reach_foreground_app() {
     session.key_down(66, '\n' as i32).unwrap();
     session.key_up(66).unwrap();
     assert!(session.app_foreground());
+}
+
+#[test]
+fn live_adb_commands_drive_session() {
+    let mut sess = engine::DeviceSession::new(None, vec![], 412, 915, Vec::<u8>::new());
+    let before_dark = sess.is_dark_mode();
+    assert!(sess.apply_live_adb_command(&format!("dark {}", !before_dark)));
+    assert_eq!(sess.is_dark_mode(), !before_dark);
+
+    // Tap empty wallpaper area -> ripple spawns; tap key/power/home -> live session updates.
+    assert!(sess.apply_live_adb_command("tap 390 620"));
+    assert!(!sess.anim.ripples.is_empty());
+    assert!(sess.apply_live_adb_command("tap 120 200")); // hits Clock icon on Home
+    assert!(!sess.is_launcher());
+    assert!(sess.apply_live_adb_command("key power"));
+    assert!(sess.apply_live_adb_command("key power"));
+    assert!(sess.apply_live_adb_command("key home"));
+    assert!(sess.is_launcher());
+    assert!(!sess.apply_live_adb_command("unknown_cmd 1 2"));
 }
 
 #[test]

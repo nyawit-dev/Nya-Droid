@@ -144,27 +144,51 @@ impl Framebuffer {
         let cy_mid = py + ph * 0.5;
         let hx = pw * 0.5 - r;
         let hy = ph * 0.5 - r;
+        // Opaque fast path: rows have a contiguous span where coverage is
+        // exactly 1 (distance <= -0.5). Fill that span with one slice fill
+        // and only run the per-pixel SDF on the thin AA edges/corners.
+        let opaque = ((color >> 24) & 0xff) == 0xff;
+        let fill_val = (color & 0x00ff_ffff) | 0xff00_0000;
 
         for iy in y0..y1 {
             let dy = (iy as f32 + 0.5 - cy_mid).abs() - hy;
             let row = iy as usize * self.width as usize;
-            for ix in x0..x1 {
-                let dx = (ix as f32 + 0.5 - cx_mid).abs() - hx;
-                let dist = sdf_round_box(dx, dy, r);
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
+            // Slice bounds default to an empty span so both edge ranges
+            // together cover the whole row when no slice is filled.
+            let (mut lo, mut hi) = (x0, x0);
+            if opaque {
+                let qy_pos = dy.max(0.0);
+                let rem = r - 0.5;
+                if qy_pos <= rem {
+                    let half = hx + (rem * rem - qy_pos * qy_pos).max(0.0).sqrt() - 0.001;
+                    if half >= 0.0 {
+                        lo = ((cx_mid - half - 0.5).ceil() as i32).clamp(x0, x1);
+                        hi = ((cx_mid + half - 0.5).floor() as i32 + 1).clamp(x0, x1);
+                        if lo < hi {
+                            self.pixels[row + lo as usize..row + hi as usize].fill(fill_val);
+                        }
+                    }
                 }
-                let a = (cov * base_a * 255.0).round() as u8;
-                if a == 0 {
-                    continue;
+            }
+            for edge in [x0..lo, hi..x1] {
+                for ix in edge {
+                    let dx = (ix as f32 + 0.5 - cx_mid).abs() - hx;
+                    let dist = sdf_round_box(dx, dy, r);
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let a = (cov * base_a * 255.0).round() as u8;
+                    if a == 0 {
+                        continue;
+                    }
+                    let idx = row + ix as usize;
+                    self.pixels[idx] = if a == 255 {
+                        fill_val
+                    } else {
+                        blend_over(with_alpha(color, a), self.pixels[idx])
+                    };
                 }
-                let idx = row + ix as usize;
-                self.pixels[idx] = if a == 255 {
-                    (color & 0x00ff_ffff) | 0xff00_0000
-                } else {
-                    blend_over(with_alpha(color, a), self.pixels[idx])
-                };
             }
         }
     }
@@ -225,20 +249,35 @@ impl Framebuffer {
             pcx + pr + 1.5,
             pcy + pr + 1.5,
         );
+        // Opaque fast path: one slice fill per row for the cov == 1 span,
+        // per-pixel SDF only on the AA rim.
+        let opaque = ((color >> 24) & 0xff) == 0xff;
+        let rem = pr - 0.5;
         for iy in y0..y1 {
             let dy = iy as f32 + 0.5 - pcy;
             let row = iy as usize * self.width as usize;
-            for ix in x0..x1 {
-                let dx = ix as f32 + 0.5 - pcx;
-                let dist = (dx * dx + dy * dy).sqrt() - pr;
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
+            let (mut lo, mut hi) = (x0, x0);
+            if opaque && dy.abs() <= rem {
+                let half = (rem * rem - dy * dy).max(0.0).sqrt() - 0.001;
+                lo = ((pcx - half - 0.5).ceil() as i32).clamp(x0, x1);
+                hi = ((pcx + half - 0.5).floor() as i32 + 1).clamp(x0, x1);
+                if lo < hi {
+                    self.pixels[row + lo as usize..row + hi as usize].fill(color);
                 }
-                let a = (cov * base_a * 255.0).round() as u8;
-                if a > 0 {
-                    let idx = row + ix as usize;
-                    self.pixels[idx] = blend_over(with_alpha(color, a), self.pixels[idx]);
+            }
+            for edge in [x0..lo, hi..x1] {
+                for ix in edge {
+                    let dx = ix as f32 + 0.5 - pcx;
+                    let dist = (dx * dx + dy * dy).sqrt() - pr;
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let a = (cov * base_a * 255.0).round() as u8;
+                    if a > 0 {
+                        let idx = row + ix as usize;
+                        self.pixels[idx] = blend_over(with_alpha(color, a), self.pixels[idx]);
+                    }
                 }
             }
         }
@@ -342,6 +381,29 @@ impl Framebuffer {
         let preset = preset % 4;
         let cw = (self.width as f32 / self.scale).round().max(1.0) as u32;
         let ch = (self.height as f32 / self.scale).round().max(1.0) as u32;
+        // Final-size cache: the bilinear upsample below is deterministic for
+        // a given (final dims, logical dims, dark, preset), so cache its
+        // result and turn later frames into a single memcpy.
+        type FinalCache = (u32, u32, u32, u32, bool, u8, Vec<u32>);
+        static FINAL_CACHE: OnceLock<Mutex<Option<FinalCache>>> = OnceLock::new();
+        let final_mutex = FINAL_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            if let Ok(fguard) = final_mutex.lock() {
+                if let Some((fw, fh, fcw, fch, fd, fp, ref px)) = *fguard {
+                    if fw == self.width
+                        && fh == self.height
+                        && fcw == cw
+                        && fch == ch
+                        && fd == dark
+                        && fp == preset
+                        && px.len() == self.pixels.len()
+                    {
+                        self.pixels.copy_from_slice(px);
+                        return;
+                    }
+                }
+            }
+        }
         let mut guard = match mutex.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -480,6 +542,17 @@ impl Framebuffer {
         };
         if cw == self.width && ch == self.height {
             self.pixels.copy_from_slice(src);
+            if let Ok(mut fguard) = final_mutex.lock() {
+                *fguard = Some((
+                    self.width,
+                    self.height,
+                    cw,
+                    ch,
+                    dark,
+                    preset,
+                    self.pixels.clone(),
+                ));
+            }
             return;
         }
         let max_sx = (cw - 1) as usize;
@@ -510,6 +583,17 @@ impl Framebuffer {
                     v,
                 );
             }
+        }
+        if let Ok(mut fguard) = final_mutex.lock() {
+            *fguard = Some((
+                self.width,
+                self.height,
+                cw,
+                ch,
+                dark,
+                preset,
+                self.pixels.clone(),
+            ));
         }
     }
 
@@ -589,10 +673,12 @@ impl Framebuffer {
         let (x0, y0, x1, y1) = self.clamp_rect_phys(pdx, pdy, pdx + pdw, pdy + pdh);
         let sw_m1 = (src.width - 1) as f32;
         let sh_m1 = (src.height - 1) as f32;
+        let inv_pdw = sw_m1 / pdw;
+        let inv_pdh = sh_m1 / pdh;
 
         for py in y0..y1 {
             let fy = py as f32 + 0.5;
-            let v = ((fy - pdy) / pdh * sh_m1).clamp(0.0, sh_m1);
+            let v = ((fy - pdy) * inv_pdh).clamp(0.0, sh_m1);
             let sy0 = v.floor() as u32;
             let sy1 = (sy0 + 1).min(src.height - 1);
             let fv = v - sy0 as f32;
@@ -612,7 +698,7 @@ impl Framebuffer {
                 if cov <= 0.0 {
                     continue;
                 }
-                let u = ((fx - pdx) / pdw * sw_m1).clamp(0.0, sw_m1);
+                let u = ((fx - pdx) * inv_pdw).clamp(0.0, sw_m1);
                 let sx0 = u.floor() as u32;
                 let sx1 = (sx0 + 1).min(src.width - 1);
                 let fu = u - sx0 as f32;
@@ -699,18 +785,18 @@ impl Framebuffer {
         let mut pen_x = x * s;
         let base_y = y_baseline * s;
         for ch in text.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, phys_size);
-            let origin_x = (pen_x + metrics.xmin as f32).round() as i32;
-            let origin_y = (base_y - metrics.ymin as f32 - metrics.height as f32).round() as i32;
-            for row in 0..metrics.height {
+            let glyph = rasterize_cached(font, ch, phys_size);
+            let origin_x = (pen_x + glyph.xmin as f32).round() as i32;
+            let origin_y = (base_y - glyph.ymin as f32 - glyph.height as f32).round() as i32;
+            for row in 0..glyph.height {
                 let py = origin_y + row as i32;
                 if py < 0 || py >= self.height as i32 {
                     continue;
                 }
                 let fb_row = py as usize * self.width as usize;
-                let bm_row = row * metrics.width;
-                for col in 0..metrics.width {
-                    let alpha = bitmap[bm_row + col];
+                let bm_row = row * glyph.width;
+                for col in 0..glyph.width {
+                    let alpha = glyph.bitmap[bm_row + col];
                     if alpha == 0 {
                         continue;
                     }
@@ -723,7 +809,7 @@ impl Framebuffer {
                     self.pixels[idx] = blend_over(src, self.pixels[idx]);
                 }
             }
-            pen_x += metrics.advance_width;
+            pen_x += glyph.advance_width;
         }
     }
 
@@ -741,6 +827,98 @@ impl Framebuffer {
             let b = ((*p & 0xff) * scale) >> 8;
             *p = a | (r << 16) | (g << 8) | b;
         }
+    }
+
+    /// Blit an offscreen layer framebuffer transformed into logical rect `(dx, dy, dw, dh)`
+    /// with anti-aliased SDF rounded corners, layer opacity (`alpha: 0..=1`), and optional
+    /// black scrim dimming (`dim: 0..=1`). Core primitive for Android icon-to-window morphs,
+    /// predictive back previews, activity push/pop, and rotation crossfades.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_layer_transformed(
+        &mut self,
+        src: &Framebuffer,
+        dx: f32,
+        dy: f32,
+        dw: f32,
+        dh: f32,
+        corner_radius: f32,
+        alpha: f32,
+        dim: f32,
+    ) {
+        if src.width == 0 || src.height == 0 || dw <= 0.0 || dh <= 0.0 || alpha <= 0.002 {
+            return;
+        }
+        let alpha = alpha.clamp(0.0, 1.0);
+        let dim_keep = 1.0 - dim.clamp(0.0, 1.0);
+        let s = self.scale;
+        let (px, py, pw, ph) = (dx * s, dy * s, dw * s, dh * s);
+        let r = (corner_radius * s).clamp(0.0, pw.min(ph) * 0.5);
+        let (x0, y0, x1, y1) = self.clamp_rect_phys(px, py, px + pw, py + ph);
+        let cx_mid = px + pw * 0.5;
+        let cy_mid = py + ph * 0.5;
+        let hx = pw * 0.5 - r;
+        let hy = ph * 0.5 - r;
+        let sw_max = src.width.saturating_sub(1) as f32;
+        let sh_max = src.height.saturating_sub(1) as f32;
+        let dim_fp = (dim_keep * 256.0).round() as u32;
+
+        for iy in y0..y1 {
+            let fy = iy as f32 + 0.5;
+            let dy_sdf = (fy - cy_mid).abs() - hy;
+            let v = ((fy - py) / ph).clamp(0.0, 1.0);
+            let sy = (v * sh_max).round() as usize;
+            let src_row = sy * src.width as usize;
+            let dst_row = iy as usize * self.width as usize;
+            for ix in x0..x1 {
+                let fx = ix as f32 + 0.5;
+                let dx_sdf = (fx - cx_mid).abs() - hx;
+                let cov = if r <= 0.01 {
+                    1.0
+                } else {
+                    (0.5 - sdf_round_box(dx_sdf, dy_sdf, r)).clamp(0.0, 1.0)
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+                let u = ((fx - px) / pw).clamp(0.0, 1.0);
+                let sx = (u * sw_max).round() as usize;
+                let mut col = src.pixels[src_row + sx] | 0xFF00_0000;
+                if dim_fp < 256 {
+                    let cr = (((col >> 16) & 0xff) * dim_fp) >> 8;
+                    let cg = (((col >> 8) & 0xff) * dim_fp) >> 8;
+                    let cb = ((col & 0xff) * dim_fp) >> 8;
+                    col = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                }
+                let eff_a = cov * alpha;
+                let idx = dst_row + ix as usize;
+                if eff_a >= 0.995 {
+                    self.pixels[idx] = col;
+                } else {
+                    self.pixels[idx] =
+                        blend_over(with_alpha(col, (eff_a * 255.0).round() as u8), self.pixels[idx]);
+                }
+            }
+        }
+    }
+
+    /// Blend a translucent black scrim across the entire framebuffer.
+    pub fn fill_scrim(&mut self, alpha: f32) {
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if a == 0 {
+            return;
+        }
+        let w = self.width as f32 / self.scale;
+        let h = self.height as f32 / self.scale;
+        self.fill_rect(0.0, 0.0, w, h, (a as u32) << 24);
+    }
+
+    /// Draw a Material 3 ink ripple circle centered at `(cx, cy)` (logical px).
+    pub fn draw_ripple(&mut self, cx: f32, cy: f32, radius: f32, alpha: f32, color: u32) {
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if a == 0 || radius <= 0.5 {
+            return;
+        }
+        self.fill_circle(cx, cy, radius, with_alpha(color, a));
     }
 
     /// Downscale this framebuffer into a tiny ARGB thumbnail `(w, h, pixels)` for Recents cards.
@@ -870,9 +1048,13 @@ impl Framebuffer {
 
 #[inline]
 fn sdf_round_box(dx: f32, dy: f32, r: f32) -> f32 {
-    let qx = dx.max(0.0);
-    let qy = dy.max(0.0);
-    (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - r
+    // Only the corner squares (dx > 0 and dy > 0) need the sqrt; everywhere
+    // else the distance reduces to a single-axis term (exact same result).
+    if dx > 0.0 && dy > 0.0 {
+        (dx * dx + dy * dy).sqrt() - r
+    } else {
+        dx.max(dy) - r
+    }
 }
 
 #[inline]
@@ -911,6 +1093,58 @@ fn blend_over(src: u32, dst: u32) -> u32 {
         chan((src >> 8) & 0xff, (dst >> 8) & 0xff) as u8,
         chan(src & 0xff, dst & 0xff) as u8,
     )
+}
+
+/// A rasterized glyph kept for reuse: `draw_text` runs every frame, and
+/// re-rasterizing (plus reallocating) every glyph every frame was a major
+/// cost on the launcher home screen.
+struct CachedGlyph {
+    xmin: i32,
+    ymin: i32,
+    width: usize,
+    height: usize,
+    advance_width: f32,
+    bitmap: Vec<u8>,
+}
+
+fn rasterize_cached(
+    font: &fontdue::Font,
+    ch: char,
+    phys_size: f32,
+) -> std::sync::Arc<CachedGlyph> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    static CACHE: OnceLock<Mutex<HashMap<(char, u32), Arc<CachedGlyph>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (ch, phys_size.to_bits());
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+        let (metrics, bitmap) = font.rasterize(ch, phys_size);
+        let glyph = Arc::new(CachedGlyph {
+            xmin: metrics.xmin,
+            ymin: metrics.ymin,
+            width: metrics.width,
+            height: metrics.height,
+            advance_width: metrics.advance_width,
+            bitmap,
+        });
+        if guard.len() > 8192 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&glyph));
+        return glyph;
+    }
+    let (metrics, bitmap) = font.rasterize(ch, phys_size);
+    Arc::new(CachedGlyph {
+        xmin: metrics.xmin,
+        ymin: metrics.ymin,
+        width: metrics.width,
+        height: metrics.height,
+        advance_width: metrics.advance_width,
+        bitmap,
+    })
 }
 
 fn system_font() -> Option<&'static fontdue::Font> {
@@ -969,6 +1203,17 @@ fn system_font() -> Option<&'static fontdue::Font> {
     .as_ref()
 }
 
+/// Linearly interpolate between two `0xAARRGGBB` colors (`t` clamped to `0.0..=1.0`).
+pub fn lerp_argb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
 /// Decode a PNG byte slice into `(width, height, ARGB pixels)`.
 pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -1025,5 +1270,28 @@ mod tests {
         assert_eq!((w, h), (16, 16));
         assert_eq!(px[0], 0xFFAA_BBCC);
         assert_eq!(px[16 * 16 - 1], 0xFF11_2233);
+    }
+
+    #[test]
+    fn lerp_argb_endpoints_and_midpoint() {
+        assert_eq!(lerp_argb(0xFF00_0000, 0xFFFF_FFFF, 0.0), 0xFF00_0000);
+        assert_eq!(lerp_argb(0xFF00_0000, 0xFFFF_FFFF, 1.0), 0xFFFF_FFFF);
+        let mid = lerp_argb(0xFF00_0000, 0xFFFF_FFFF, 0.5);
+        assert_eq!((mid >> 16) & 0xff, 128);
+        assert_eq!((mid >> 8) & 0xff, 128);
+        assert_eq!(mid & 0xff, 128);
+    }
+
+    #[test]
+    fn blit_layer_transformed_rounds_corners_and_dims() {
+        let src = Framebuffer::new(40, 40, 0xFFFF_FFFF);
+        let mut dst = Framebuffer::new(80, 80, 0xFF00_0000);
+        dst.blit_layer_transformed(&src, 10.0, 10.0, 60.0, 60.0, 14.0, 1.0, 0.5);
+        // Outside rounded corner remains untouched black.
+        assert_eq!(dst.get_pixel(10, 10), 0xFF00_0000);
+        // Center is white dimmed by 50% (~127).
+        let center = dst.get_pixel(40, 40);
+        let r = (center >> 16) & 0xff;
+        assert!((120..=136).contains(&r), "expected dimmed ~128, got {r}");
     }
 }

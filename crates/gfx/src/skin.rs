@@ -276,7 +276,11 @@ fn icon_shape_sdf(shape: IconShape, dx: f32, dy: f32, r: f32) -> f32 {
             // from the implicit value (plenty for 1px AA coverage).
             let nx = dx / r;
             let ny = dy / r;
-            let f = (nx.powi(4) + ny.powi(4)).powf(0.25);
+            let nx2 = nx * nx;
+            let ny2 = ny * ny;
+            // (x^4 + y^4)^(1/4) == sqrt(sqrt(x^4 + y^4)) for x^4+y^4 >= 0;
+            // two hardware sqrts instead of a powf per pixel.
+            let f = (nx2 * nx2 + ny2 * ny2).sqrt().sqrt();
             (f - 1.0) * r
         }
         IconShape::RoundedSquare => round_box_sdf(dx, dy, r, r * 0.28),
@@ -296,9 +300,12 @@ fn icon_shape_sdf(shape: IconShape, dx: f32, dy: f32, r: f32) -> f32 {
 fn round_box_sdf(dx: f32, dy: f32, half: f32, corner: f32) -> f32 {
     let qx = dx.abs() - (half - corner);
     let qy = dy.abs() - (half - corner);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - corner
+    // Sqrt only needed in the corner squares (exact same distance).
+    if qx > 0.0 && qy > 0.0 {
+        (qx * qx + qy * qy).sqrt() - corner
+    } else {
+        qx.max(qy) - corner
+    }
 }
 
 /// Fill the era icon mask at (`cx`, `cy`) with half-size `r` in `color`.
@@ -547,6 +554,31 @@ impl Framebuffer {
         let api = skin.api.clamp(30, 35);
         let cw = (self.width as f32 / self.scale).round().max(1.0) as u32;
         let ch = (self.height as f32 / self.scale).round().max(1.0) as u32;
+        // Final-size cache: skip the per-frame bilinear upsample entirely
+        // once this exact (final dims, logical dims, era, accent, preset)
+        // wallpaper has been rendered — later frames are one memcpy.
+        type FinalCache = (u32, u32, u32, u32, bool, u32, u32, u8, Vec<u32>);
+        static FINAL_CACHE: OnceLock<Mutex<Option<FinalCache>>> = OnceLock::new();
+        let final_mutex = FINAL_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            if let Ok(fguard) = final_mutex.lock() {
+                if let Some((fw, fh, fcw, fch, fd, fa, facc, fp, ref px)) = *fguard {
+                    if fw == self.width
+                        && fh == self.height
+                        && fcw == cw
+                        && fch == ch
+                        && fd == dark
+                        && fa == api
+                        && facc == skin.accent
+                        && fp == preset
+                        && px.len() == self.pixels.len()
+                    {
+                        self.pixels.copy_from_slice(px);
+                        return;
+                    }
+                }
+            }
+        }
         let mut guard = match mutex.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -606,6 +638,19 @@ impl Framebuffer {
         };
         if cw == self.width && ch == self.height {
             self.pixels.copy_from_slice(src);
+            if let Ok(mut fguard) = final_mutex.lock() {
+                *fguard = Some((
+                    self.width,
+                    self.height,
+                    cw,
+                    ch,
+                    dark,
+                    api,
+                    skin.accent,
+                    preset,
+                    self.pixels.clone(),
+                ));
+            }
             return;
         }
         let max_sx = (cw - 1) as usize;
@@ -634,6 +679,19 @@ impl Framebuffer {
                     v,
                 );
             }
+        }
+        if let Ok(mut fguard) = final_mutex.lock() {
+            *fguard = Some((
+                self.width,
+                self.height,
+                cw,
+                ch,
+                dark,
+                api,
+                skin.accent,
+                preset,
+                self.pixels.clone(),
+            ));
         }
     }
 }

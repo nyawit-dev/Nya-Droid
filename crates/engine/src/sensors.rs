@@ -1,5 +1,8 @@
 //! Simulated device sensors, environment controls (`Features / I/O`),
-//! developer debug overlays, and key=value persistence (`state.conf`).
+//! developer debug overlays, and key=value persistence. Runtime
+//! settings live in `settings.conf` per instance — separate from the
+//! device definition (`device.conf`, see the `device` crate) — with a
+//! read fallback to the legacy `state.conf` name.
 
 use std::path::Path;
 use std::time::Instant;
@@ -100,6 +103,10 @@ pub struct SensorState {
     pub show_tap_points: bool,
     pub layout_bounds: bool,
     pub slow_animations: bool,
+    pub window_anim_scale: f32,
+    pub transition_anim_scale: f32,
+    pub animator_duration_scale: f32,
+    pub reduce_motion: bool,
     pub override_time: Option<String>,
     pub last_shake: Option<Instant>,
     pub last_tap: Option<(f32, f32, Instant)>,
@@ -131,6 +138,10 @@ impl Default for SensorState {
             show_tap_points: false,
             layout_bounds: false,
             slow_animations: false,
+            window_anim_scale: 1.0,
+            transition_anim_scale: 1.0,
+            animator_duration_scale: 1.0,
+            reduce_motion: false,
             override_time: None,
             last_shake: None,
             last_tap: None,
@@ -176,6 +187,16 @@ impl SensorState {
         out.push_str(&format!("show_tap_points={}\n", self.show_tap_points));
         out.push_str(&format!("layout_bounds={}\n", self.layout_bounds));
         out.push_str(&format!("slow_animations={}\n", self.slow_animations));
+        out.push_str(&format!("window_anim_scale={:.2}\n", self.window_anim_scale));
+        out.push_str(&format!(
+            "transition_anim_scale={:.2}\n",
+            self.transition_anim_scale
+        ));
+        out.push_str(&format!(
+            "animator_duration_scale={:.2}\n",
+            self.animator_duration_scale
+        ));
+        out.push_str(&format!("reduce_motion={}\n", self.reduce_motion));
         if let Some(t) = &self.override_time {
             out.push_str(&format!("override_time={t}\n"));
         }
@@ -284,6 +305,26 @@ impl SensorState {
                         self.slow_animations = b;
                     }
                 }
+                "window_anim_scale" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        self.window_anim_scale = f.clamp(0.0, 10.0);
+                    }
+                }
+                "transition_anim_scale" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        self.transition_anim_scale = f.clamp(0.0, 10.0);
+                    }
+                }
+                "animator_duration_scale" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        self.animator_duration_scale = f.clamp(0.0, 10.0);
+                    }
+                }
+                "reduce_motion" => {
+                    if let Ok(b) = v.parse() {
+                        self.reduce_motion = b;
+                    }
+                }
                 "override_time" => {
                     self.override_time = if v.is_empty() {
                         None
@@ -303,4 +344,32 @@ impl SensorState {
         }
         let _ = std::fs::write(path, self.format_conf(dark_mode, volume_level));
     }
+}
+
+/// Per-instance runtime settings file name (`settings.conf`), kept
+/// separate from the device definition file (`device.conf`).
+pub const SETTINGS_FILE: &str = "settings.conf";
+/// Legacy settings file name, still read as a fallback for instances
+/// created before the device/settings split.
+pub const LEGACY_STATE_FILE: &str = "state.conf";
+
+/// Path new settings are written to inside an instance directory.
+pub fn settings_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(SETTINGS_FILE)
+}
+
+/// Existing settings file to *read* from an instance directory:
+/// `settings.conf` when present, else the legacy `state.conf`, else
+/// the canonical `settings.conf` path (for first-time reads that
+/// simply miss).
+pub fn existing_settings_path(dir: &Path) -> std::path::PathBuf {
+    let settings = dir.join(SETTINGS_FILE);
+    if settings.exists() {
+        return settings;
+    }
+    let legacy = dir.join(LEGACY_STATE_FILE);
+    if legacy.exists() {
+        return legacy;
+    }
+    settings
 }

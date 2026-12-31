@@ -18,6 +18,10 @@ pub struct AdbConfig {
     pub instance_dir: PathBuf,
     pub width: i32,
     pub height: i32,
+    /// Android API level reported in the CNXN banner
+    /// (`ro.build.version.sdk`), so host tools show the same
+    /// Android version as the booted device definition.
+    pub api_level: u32,
 }
 
 impl Default for AdbConfig {
@@ -29,6 +33,7 @@ impl Default for AdbConfig {
             instance_dir: PathBuf::from(".nyawit/default"),
             width: 360,
             height: 720,
+            api_level: 33,
         }
     }
 }
@@ -79,6 +84,12 @@ impl ConnWriter {
 
 pub fn serve(config: AdbConfig) -> std::io::Result<()> {
     let listener = TcpListener::bind(&config.bind)?;
+    serve_with_listener(listener, config)
+}
+
+/// Serve ADB over an already-bound `TcpListener` (eliminates TOCTOU port races
+/// when spawning multiple simulator instances in parallel).
+pub fn serve_with_listener(listener: TcpListener, config: AdbConfig) -> std::io::Result<()> {
     eprintln!("[adb] listening on {}", config.bind);
     let shared = Rc::new(Shared {
         session: Mutex::new(None),
@@ -91,7 +102,6 @@ pub fn serve(config: AdbConfig) -> std::io::Result<()> {
         match conn {
             Ok(stream) => {
                 let sh = shared.clone();
-                // Single-connection MVP (VM is not Send because file handles use Box<dyn Write>).
                 if let Err(e) = handle_connection(stream, sh.clone()) {
                     sh.log(format!("connection ended: {e}"));
                 }
@@ -102,6 +112,36 @@ pub fn serve(config: AdbConfig) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Append one live command for the running GUI `DeviceSession` to pick up
+/// immediately from `<instance_dir>/inbox/adb_commands.queue`.
+fn queue_live_adb(shared: &Shared, line: &str) {
+    use std::io::Write;
+    let inbox = shared.config.instance_dir.join("inbox");
+    if std::fs::create_dir_all(&inbox).is_ok() {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(inbox.join("adb_commands.queue"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+fn queue_open_url(shared: &Shared, uri: &str) {
+    use std::io::Write;
+    let inbox = shared.config.instance_dir.join("inbox");
+    if std::fs::create_dir_all(&inbox).is_ok() {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(inbox.join("openurl.queue"))
+        {
+            let _ = writeln!(f, "{uri}");
+        }
+    }
 }
 
 fn handle_connection(mut stream: TcpStream, shared: Rc<Shared>) -> std::io::Result<()> {
@@ -117,8 +157,8 @@ fn handle_connection(mut stream: TcpStream, shared: Rc<Shared>) -> std::io::Resu
     shared.log(format!("CNXN from host: {peer}"));
 
     let banner = format!(
-        "device::ro.product.name=NyawitDroid;ro.product.model={};ro.product.device=nyawit;ro.build.version.sdk=33;features=cmd,shell_v2",
-        shared.config.device_name
+        "device::ro.product.name=NyawitDroid;ro.product.model={};ro.product.device=nyawit;ro.build.version.sdk={};features=cmd",
+        shared.config.device_name, shared.config.api_level
     );
     let mut banner_bytes = banner.into_bytes();
     banner_bytes.push(0);
@@ -274,7 +314,7 @@ fn match_shell(cmd: &str, shared: &Rc<Shared>) -> String {
             let rest = cmd.strip_prefix("echo").unwrap_or("").trim();
             format!("{rest}\n")
         }
-        "getprop" => cmd_getprop(&parts),
+        "getprop" => cmd_getprop(&parts, shared),
         "pm" => cmd_pm(&parts, cmd, shared),
         "cmd" => {
             // cmd package ... / cmd activity ...
@@ -288,8 +328,8 @@ fn match_shell(cmd: &str, shared: &Rc<Shared>) -> String {
         }
         "am" => cmd_am(&parts, cmd, shared),
         "dumpsys" => cmd_dumpsys(&parts, shared),
-        "input" => "OK\n".to_string(),
-        "settings" => "OK\n".to_string(),
+        "input" => cmd_input(&parts, cmd, shared),
+        "settings" => cmd_settings(&parts, shared),
         "ls" => {
             let path = parts.get(1).copied().unwrap_or("/");
             format!("ls: {path}: (virtual)\n")
@@ -299,34 +339,122 @@ fn match_shell(cmd: &str, shared: &Rc<Shared>) -> String {
     }
 }
 
-fn cmd_getprop(parts: &[&str]) -> String {
-    let get = |k: &str| -> &str {
+fn cmd_getprop(parts: &[&str], shared: &Rc<Shared>) -> String {
+    let cfg = &shared.config;
+    // Identity derived from the booted device definition, like a
+    // real emulator's props. In particular the ABI props must be
+    // non-empty and match the host architecture our native loader
+    // can execute — Android Studio refuses to deploy split APKs
+    // ("none of the split apks are compatible with ABIs \"\"") when
+    // `ro.product.cpu.abi*` come back empty.
+    let manufacturer = if cfg.device_name.starts_with("Galaxy") {
+        "samsung"
+    } else if cfg.device_name == "NyawitDroid" {
+        "NyawitDroid"
+    } else {
+        "Google"
+    };
+    let release = match cfg.api_level {
+        30 => "11",
+        31 => "12",
+        32 => "12L",
+        34 => "14",
+        35 => "15",
+        _ => "13",
+    };
+    let build_id = match cfg.api_level {
+        30 => "RQ3A.210905.001",
+        31 => "SP1A.210812.016",
+        32 => "SP2A.220405.004",
+        34 => "UP1A.231005.007",
+        35 => "AP4A.241005.013",
+        _ => "TP1A.220624.014",
+    };
+    let abi = match std::env::consts::ARCH {
+        "aarch64" => "arm64-v8a",
+        "x86" => "x86",
+        "arm" => "armeabi-v7a",
+        _ => "x86_64",
+    };
+    let (abi64, abi32) = match abi {
+        "x86_64" | "arm64-v8a" => (abi, ""),
+        other => ("", other),
+    };
+    let fingerprint = format!(
+        "{}/nyawit/nyawit:{release}/{build_id}/eng.nyawit:userdebug/release-keys",
+        manufacturer.to_lowercase()
+    );
+    let get = |k: &str| -> String {
         match k {
-            "ro.product.name" => "NyawitDroid",
-            "ro.product.model" => "NyawitDroid",
-            "ro.product.device" => "nyawit",
-            "ro.product.manufacturer" => "NyawitDroid",
-            "ro.build.version.sdk" | "ro.build.version.sdk_full" => "33",
-            "ro.build.version.release" => "13",
-            "ro.build.version.codename" => "REL",
-            "ro.build.characteristics" => "emulator",
-            "ro.debuggable" => "1",
-            "ro.serialno" | "ro.boot.serialno" => "nyawit-1",
-            _ => "",
+            "ro.product.name" => "NyawitDroid".to_string(),
+            "ro.product.model" => cfg.device_name.clone(),
+            "ro.product.device" => "nyawit".to_string(),
+            "ro.product.board" => "nyawit".to_string(),
+            "ro.product.brand" => manufacturer.to_string(),
+            "ro.product.manufacturer" => manufacturer.to_string(),
+            "ro.build.version.sdk" | "ro.build.version.sdk_full" => cfg.api_level.to_string(),
+            "ro.build.version.release" => release.to_string(),
+            "ro.build.version.codename" => "REL".to_string(),
+            "ro.build.version.incremental" => "eng.nyawit".to_string(),
+            "ro.build.id" => build_id.to_string(),
+            "ro.build.display.id" => build_id.to_string(),
+            "ro.build.fingerprint" => fingerprint.clone(),
+            "ro.build.type" => "userdebug".to_string(),
+            "ro.build.tags" => "release-keys".to_string(),
+            "ro.build.host" => "nyawit".to_string(),
+            "ro.build.characteristics" => "emulator".to_string(),
+            "ro.kernel.qemu" => "1".to_string(),
+            "ro.hardware" => "nyawit".to_string(),
+            "ro.board.platform" => "nyawit".to_string(),
+            "ro.soc.manufacturer" => "Nyawit".to_string(),
+            "ro.soc.model" => "Nyawit Virtual Device".to_string(),
+            "ro.product.cpu.abi" => abi.to_string(),
+            "ro.product.cpu.abilist" => abi.to_string(),
+            "ro.product.cpu.abilist64" => abi64.to_string(),
+            "ro.product.cpu.abilist32" => abi32.to_string(),
+            "sys.boot_completed" => "1".to_string(),
+            "dev.bootcomplete" => "1".to_string(),
+            "ro.debuggable" => "1".to_string(),
+            "ro.serialno" | "ro.boot.serialno" => "nyawit-1".to_string(),
+            _ => String::new(),
         }
     };
     if parts.len() == 1 {
-        // full dump (small)
+        // Full dump: host tools (Android Studio) also read the ABI
+        // and identity props from this form.
         let keys = [
             "ro.product.name",
             "ro.product.model",
             "ro.product.device",
+            "ro.product.board",
+            "ro.product.brand",
             "ro.product.manufacturer",
+            "ro.product.cpu.abi",
+            "ro.product.cpu.abilist",
+            "ro.product.cpu.abilist64",
+            "ro.product.cpu.abilist32",
             "ro.build.version.sdk",
+            "ro.build.version.sdk_full",
             "ro.build.version.release",
+            "ro.build.version.codename",
+            "ro.build.version.incremental",
+            "ro.build.id",
+            "ro.build.display.id",
+            "ro.build.fingerprint",
+            "ro.build.type",
+            "ro.build.tags",
+            "ro.build.host",
             "ro.build.characteristics",
+            "ro.kernel.qemu",
+            "ro.hardware",
+            "ro.board.platform",
+            "ro.soc.manufacturer",
+            "ro.soc.model",
+            "sys.boot_completed",
+            "dev.bootcomplete",
             "ro.debuggable",
             "ro.serialno",
+            "ro.boot.serialno",
         ];
         let mut out = String::new();
         for k in keys {
@@ -422,6 +550,7 @@ fn install_from_path(shared: &Rc<Shared>, path: &str) -> Result<String, String> 
     if let Some(sess) = guard.as_mut() {
         sess.add_installed(app);
     }
+    queue_live_adb(shared, "reload_apps");
     shared.log(format!("installed package {}", info.package));
     Ok(info.package)
 }
@@ -447,8 +576,9 @@ fn cmd_am(parts: &[&str], full: &str, shared: &Rc<Shared>) -> String {
     let sub = parts.get(1).copied().unwrap_or("");
     match sub {
         "start" | "start-activity" => {
-            // find -n pkg/cls or -n pkg/.cls
+            // Support VIEW intents with -d <uri> directly into the live browser.
             let mut component: Option<String> = None;
+            let mut data_uri: Option<String> = None;
             let mut i = 2;
             while i < parts.len() {
                 if parts[i] == "-n" && i + 1 < parts.len() {
@@ -456,16 +586,27 @@ fn cmd_am(parts: &[&str], full: &str, shared: &Rc<Shared>) -> String {
                     i += 2;
                     continue;
                 }
-                // sometimes component is passed positionally
+                if parts[i] == "-d" && i + 1 < parts.len() {
+                    data_uri = Some(parts[i + 1].to_string());
+                    i += 2;
+                    continue;
+                }
                 if parts[i].contains('/') && !parts[i].starts_with('-') {
                     component = Some(parts[i].to_string());
                 }
                 i += 1;
             }
+            if component.is_none() {
+                if let Some(uri) = data_uri {
+                    queue_open_url(shared, &uri);
+                    return format!("Starting: Intent {{ act=VIEW dat={uri} }}\n");
+                }
+            }
             let Some(comp) = component else {
                 return format!("Error: no component in: {full}\n");
             };
             let pkg = comp.split('/').next().unwrap_or(&comp).to_string();
+            queue_live_adb(shared, &format!("launch {pkg}"));
             if let Err(e) = ensure_session(shared) {
                 return format!("Error: {e}\n");
             }
@@ -479,6 +620,50 @@ fn cmd_am(parts: &[&str], full: &str, shared: &Rc<Shared>) -> String {
         "force-stop" => "OK\n".to_string(),
         _ => format!("am: unsupported: {full}\n"),
     }
+}
+
+fn cmd_input(parts: &[&str], full: &str, shared: &Rc<Shared>) -> String {
+    let sub = parts.get(1).copied().unwrap_or("");
+    match sub {
+        "tap" if parts.len() >= 4 => {
+            queue_live_adb(shared, &format!("tap {} {}", parts[2], parts[3]));
+            "OK\n".to_string()
+        }
+        "swipe" if parts.len() >= 6 => {
+            queue_live_adb(
+                shared,
+                &format!("swipe {} {} {} {}", parts[2], parts[3], parts[4], parts[5]),
+            );
+            "OK\n".to_string()
+        }
+        "keyevent" if parts.len() >= 3 => {
+            queue_live_adb(shared, &format!("key {}", parts[2]));
+            "OK\n".to_string()
+        }
+        "text" => {
+            let txt = full
+                .split_once("text")
+                .map(|(_, r)| r.trim_start())
+                .unwrap_or("");
+            if !txt.is_empty() {
+                queue_live_adb(shared, &format!("text {txt}"));
+            }
+            "OK\n".to_string()
+        }
+        _ => format!("input: unsupported: {full}\n"),
+    }
+}
+
+fn cmd_settings(parts: &[&str], shared: &Rc<Shared>) -> String {
+    // Minimal support for `settings put secure ui_night_mode <1|2>`
+    if parts.len() >= 5 && parts[1] == "put" && parts[3] == "ui_night_mode" {
+        match parts[4] {
+            "2" | "yes" | "true" => queue_live_adb(shared, "dark true"),
+            "1" | "no" | "false" => queue_live_adb(shared, "dark false"),
+            _ => {}
+        }
+    }
+    "OK\n".to_string()
 }
 
 fn cmd_dumpsys(parts: &[&str], shared: &Rc<Shared>) -> String {
@@ -849,6 +1034,7 @@ mod tests {
             instance_dir: PathBuf::from(".tmp-fase4/test-instance"),
             width: 360,
             height: 720,
+            api_level: 33,
         };
         let shared = Rc::new(Shared {
             session: Mutex::new(None),

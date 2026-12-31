@@ -17,6 +17,14 @@ public class Context {
         return this;
     }
 
+    public SharedPreferences getSharedPreferences(String name, int mode) {
+        return SharedPreferences.open(name);
+    }
+
+    public void startActivity(Intent intent) {
+        // Host-safe no-op fallback until full Activity back-stack dispatch is wired.
+    }
+
     /** Returns the named system service manager, or null for services
      *  this device does not provide. Cast to LocationManager,
      *  ConnectivityManager, or ClipboardManager as appropriate. */

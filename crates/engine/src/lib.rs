@@ -160,6 +160,8 @@ pub struct DeviceSession<W: Write> {
     instance_dir: Option<PathBuf>,
     activity_class: Option<String>,
     activity_handle: Option<u64>,
+    /// Back stack of paused/stopped Activities `(class_name, root_handle)`.
+    activity_stack: Vec<(String, u64)>,
     /// Lifecycle state of the current activity (None when no app).
     lifecycle: LifecycleState,
     /// In-flight touch stream being delivered to the app.
@@ -246,6 +248,7 @@ impl<W: Write> DeviceSession<W> {
             instance_dir: None,
             activity_class: None,
             activity_handle: None,
+            activity_stack: Vec::new(),
             lifecycle: LifecycleState::None,
             touch: TouchTracker::new(),
             keys: KeyTracker::new(),
@@ -292,7 +295,7 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn set_instance_dir(&mut self, dir: PathBuf) {
-        let state_path = dir.join("state.conf");
+        let state_path = sensors::existing_settings_path(&dir);
         let (dark, vol) = self.sensors.load_from(&state_path);
         if let Some(d) = dark {
             self.dark_mode = d;
@@ -307,8 +310,11 @@ impl<W: Write> DeviceSession<W> {
 
     pub fn save_state(&self) {
         if let Some(dir) = &self.instance_dir {
-            self.sensors
-                .save_to(&dir.join("state.conf"), self.dark_mode, self.volume_level);
+            self.sensors.save_to(
+                &sensors::settings_path(dir),
+                self.dark_mode,
+                self.volume_level,
+            );
             self.apps.save_notes(dir);
         }
     }
@@ -397,6 +403,17 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn toggle_dark_mode(&mut self) {
+        let scale = self
+            .animation_scales()
+            .effective_animator(self.sensors.slow_animations);
+        if scale > 0.001 {
+            self.anim.snapshot_from = self.take_clean_snapshot();
+            self.anim.theme_fade = Some(Transition::start_with(
+                220,
+                anim::Easing::Standard,
+                scale,
+            ));
+        }
         self.dark_mode = !self.dark_mode;
         self.save_state();
         self.show_toast(if self.dark_mode {
@@ -471,13 +488,26 @@ impl<W: Write> DeviceSession<W> {
             self.show_toast("Fingerprint not enrolled");
             return;
         }
+        let scale = self
+            .animation_scales()
+            .effective_animator(self.sensors.slow_animations);
         self.sensors.bio_feedback = Some((matched, Instant::now()));
         if matched && self.locked {
+            self.anim.snapshot_from = self.capture_screen_snapshot();
             self.locked = false;
-            self.anim.unlock_fade = Some(Transition::start(220, self.sensors.slow_animations));
+            self.anim.unlock_fade = Some(Transition::start_with(
+                280,
+                anim::Easing::EmphasizedDecelerate,
+                scale,
+            ));
             self.chime(880.0, 90);
             self.show_toast("Biometric Match");
         } else {
+            self.anim.bio_shake = Some(Transition::start_with(
+                360,
+                anim::Easing::Linear,
+                scale,
+            ));
             self.chime(220.0, 120);
             self.show_toast("Fingerprint Not Recognized");
         }
@@ -529,7 +559,68 @@ impl<W: Write> DeviceSession<W> {
         }
     }
 
+    fn begin_app_enter_anim(&mut self) {
+        let scale = self
+            .animation_scales()
+            .effective_window(self.sensors.slow_animations);
+        if scale <= 0.001 {
+            return;
+        }
+        self.anim.snapshot_from = self.take_clean_snapshot();
+        let (w, h) = (self.width as f32, self.height as f32);
+        let (ax, ay) = self
+            .sensors
+            .last_tap
+            .map(|(x, y, _)| (x, y))
+            .unwrap_or((w * 0.5, h * 0.5));
+        let sz = 56.0;
+        self.anim.app_anchor = Some(anim::AnchorRect {
+            x: (ax - sz * 0.5).clamp(0.0, (w - sz).max(0.0)),
+            y: (ay - sz * 0.5).clamp(0.0, (h - sz).max(0.0)),
+            w: sz,
+            h: sz,
+            radius: 22.0,
+        });
+        self.anim.app_enter = Some(Transition::start_with(
+            320,
+            anim::Easing::EmphasizedDecelerate,
+            scale,
+        ));
+    }
+
+    fn begin_app_exit_anim(&mut self) {
+        let scale = self
+            .animation_scales()
+            .effective_window(self.sensors.slow_animations);
+        if scale <= 0.001 {
+            return;
+        }
+        self.anim.snapshot_from = self.take_clean_snapshot();
+        self.anim.app_exit = Some(Transition::start_with(
+            260,
+            anim::Easing::EmphasizedAccelerate,
+            scale,
+        ));
+    }
+
+    fn begin_activity_slide(&mut self, forward: bool) {
+        let scale = self
+            .animation_scales()
+            .effective_transition(self.sensors.slow_animations);
+        if scale <= 0.001 {
+            return;
+        }
+        self.anim.snapshot_from = self.take_clean_snapshot();
+        self.anim.activity_forward = forward;
+        self.anim.activity_slide = Some(Transition::start_with(
+            260,
+            anim::Easing::Emphasized,
+            scale,
+        ));
+    }
+
     fn enter_system_screen(&mut self, screen: SystemScreen, title: &str, id: &str) {
+        self.begin_app_enter_anim();
         self.background_activity();
         self.capture_current_recent();
         self.system_screen = screen;
@@ -541,7 +632,6 @@ impl<W: Write> DeviceSession<W> {
         self.apps.drawer_open = false;
         self.apps.search_active = false;
         self.apps.context_menu = None;
-        self.anim.app_enter = Some(Transition::start(220, self.sensors.slow_animations));
         self.pending_thumb_capture = Some((id.to_owned(), title.to_owned()));
     }
 
@@ -689,16 +779,38 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn toggle_power_lock(&mut self) {
+        let scale = self
+            .animation_scales()
+            .effective_window(self.sensors.slow_animations);
+        let prev = if scale > 0.001 {
+            self.capture_screen_snapshot()
+        } else {
+            None
+        };
         self.locked = !self.locked;
         if self.locked {
+            self.anim.snapshot_from = prev;
+            self.anim.power_fade = Some(Transition::start_with(
+                240,
+                anim::Easing::StandardAccelerate,
+                scale,
+            ));
             self.background_activity();
             self.webcam = None;
-        } else if self.activity_handle.is_some()
-            && !self.launcher_mode
-            && self.system_screen == SystemScreen::None
-        {
-            if let Err(e) = self.foreground_activity() {
-                eprintln!("[engine] unlock lifecycle failed: {e}");
+        } else {
+            self.anim.snapshot_from = prev;
+            self.anim.unlock_fade = Some(Transition::start_with(
+                280,
+                anim::Easing::EmphasizedDecelerate,
+                scale,
+            ));
+            if self.activity_handle.is_some()
+                && !self.launcher_mode
+                && self.system_screen == SystemScreen::None
+            {
+                if let Err(e) = self.foreground_activity() {
+                    eprintln!("[engine] unlock lifecycle failed: {e}");
+                }
             }
         }
         self.quick_settings = false;
@@ -790,6 +902,41 @@ impl<W: Write> DeviceSession<W> {
             || self.system_screen == SystemScreen::Clock
     }
 
+    pub fn animation_scales(&self) -> anim::AnimationScales {
+        anim::AnimationScales {
+            window: self.sensors.window_anim_scale,
+            transition: self.sensors.transition_anim_scale,
+            animator: self.sensors.animator_duration_scale,
+            reduce_motion: self.sensors.reduce_motion,
+        }
+    }
+
+    /// Start the cold-boot NyawitDroid emblem pulse & reveal animation.
+    pub fn start_boot_animation(&mut self) {
+        let scale = self
+            .animation_scales()
+            .effective_window(self.sensors.slow_animations);
+        if scale > 0.001 {
+            self.anim.boot_anim = Some(Transition::start_with(
+                950,
+                anim::Easing::EmphasizedDecelerate,
+                scale,
+            ));
+        }
+    }
+
+    /// Snapshot the current rendered guest screen into an offscreen buffer
+    /// for compositor transitions (icon-to-window morph, predictive back,
+    /// activity push/pop, theme crossfade).
+    pub fn capture_screen_snapshot(&self) -> Option<gfx::Framebuffer> {
+        self.vm.framebuffer().cloned()
+    }
+
+    fn take_clean_snapshot(&mut self) -> Option<gfx::Framebuffer> {
+        self.anim.ripples.clear();
+        self.capture_screen_snapshot()
+    }
+
     /// True when a high-frequency (60 Hz) redraw is needed (animations/stopwatch).
     pub fn needs_animation_tick(&self) -> bool {
         self.anim.is_animating() || self.apps.has_live_tick()
@@ -838,7 +985,7 @@ impl<W: Write> DeviceSession<W> {
         let reload_flag = inbox.join("reload_state.flag");
         if reload_flag.exists() {
             let _ = std::fs::remove_file(&reload_flag);
-            let (d, v) = self.sensors.load_from(&dir.join("state.conf"));
+            let (d, v) = self.sensors.load_from(&sensors::existing_settings_path(&dir));
             if let Some(dm) = d {
                 self.dark_mode = dm;
             }
@@ -847,7 +994,116 @@ impl<W: Write> DeviceSession<W> {
             }
             changed = true;
         }
+        let adb_file = inbox.join("adb_commands.queue");
+        if let Ok(text) = std::fs::read_to_string(&adb_file) {
+            let _ = std::fs::remove_file(&adb_file);
+            for line in text.lines() {
+                if self.apply_live_adb_command(line) {
+                    changed = true;
+                }
+            }
+        }
         changed
+    }
+
+    /// Execute one live command forwarded by the ADB sidecar directly on
+    /// this running `DeviceSession` so Android Studio / `adb` actions
+    /// animate immediately inside the simulator window.
+    pub fn apply_live_adb_command(&mut self, raw: &str) -> bool {
+        let line = raw.trim();
+        if line.is_empty() {
+            return false;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts[0] {
+            "reload_apps" => {
+                self.reload_installed_apps();
+                true
+            }
+            "launch" if parts.len() >= 2 => self.launch_package(parts[1]).is_ok(),
+            "tap" if parts.len() >= 3 => {
+                if let (Ok(x), Ok(y)) = (parts[1].parse::<f32>(), parts[2].parse::<f32>()) {
+                    let _ = self.tap(x, y);
+                    true
+                } else {
+                    false
+                }
+            }
+            "swipe" if parts.len() >= 5 => {
+                if let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
+                    parts[1].parse::<f32>(),
+                    parts[2].parse::<f32>(),
+                    parts[3].parse::<f32>(),
+                    parts[4].parse::<f32>(),
+                ) {
+                    let _ = self.swipe(x0, y0, x1, y1);
+                    true
+                } else {
+                    false
+                }
+            }
+            "key" if parts.len() >= 2 => {
+                match parts[1].to_ascii_lowercase().as_str() {
+                    "home" | "3" | "keycode_home" => self.press_home(),
+                    "back" | "4" | "keycode_back" => {
+                        let _ = self.press_back();
+                    }
+                    "recents" | "187" | "keycode_app_switch" => self.show_recents(),
+                    "power" | "26" | "keycode_power" => self.toggle_power_lock(),
+                    "volup" | "24" | "keycode_volume_up" => self.volume_up(),
+                    "voldown" | "25" | "keycode_volume_down" => self.volume_down(),
+                    "enter" | "66" | "keycode_enter" => self.submit_enter(),
+                    _ => return false,
+                }
+                true
+            }
+            "text" => {
+                let txt = line.strip_prefix("text").unwrap_or("").trim_start();
+                if txt.is_empty() {
+                    return false;
+                }
+                for ch in txt.chars() {
+                    self.text_input(ch);
+                }
+                true
+            }
+            "dark" if parts.len() >= 2 => {
+                if let Ok(want_dark) = parts[1].parse::<bool>() {
+                    if self.dark_mode != want_dark {
+                        self.toggle_dark_mode();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Re-scan `<instance_dir>/apps/*.apk` and register any newly installed
+    /// packages (used after `adb install` completes in the sidecar).
+    pub fn reload_installed_apps(&mut self) {
+        let Some(dir) = self.instance_dir.clone() else {
+            return;
+        };
+        if let Ok(apps) = list_installed_apps(&dir) {
+            for app in apps {
+                let exists = self
+                    .installed
+                    .iter()
+                    .any(|a| a.info.package == app.info.package);
+                if !exists {
+                    let label = app
+                        .info
+                        .application_label
+                        .clone()
+                        .unwrap_or_else(|| app.info.package.clone());
+                    self.add_installed(app);
+                    self.show_toast(format!("Installed {label}"));
+                }
+            }
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
@@ -1055,12 +1311,43 @@ impl<W: Write> DeviceSession<W> {
         let _ = self.vm.consume_activity_finished();
     }
 
+    /// Number of backgrounded Activities waiting behind the current one.
+    pub fn activity_stack_len(&self) -> usize {
+        self.activity_stack.len()
+    }
+
+    /// Push the current resumed Activity onto the back stack (stopped).
+    pub fn push_current_activity(&mut self) {
+        if let (Some(cls), Some(handle)) = (self.activity_class.take(), self.activity_handle.take()) {
+            self.activity_handle = Some(handle);
+            self.activity_class = Some(cls.clone());
+            self.background_activity();
+            self.activity_handle = None;
+            self.activity_class = None;
+            self.lifecycle = LifecycleState::None;
+            self.activity_stack.push((cls, handle));
+        }
+    }
+
     /// If the app called finish() during dispatch, tear it down and
-    /// return to the launcher. Returns true when that happened.
+    /// either pop the previous Activity on the back stack (with Android
+    /// horizontal slide-back animation) or return to the launcher.
     fn check_activity_finished(&mut self) -> bool {
         if self.activity_handle.is_some() && self.vm.consume_activity_finished() {
             self.destroy_activity();
-            self.launcher_mode = true;
+            if let Some((prev_cls, prev_handle)) = self.activity_stack.pop() {
+                self.begin_activity_slide(false);
+                self.activity_class = Some(prev_cls);
+                self.activity_handle = Some(prev_handle);
+                self.lifecycle = LifecycleState::Stopped;
+                self.launcher_mode = false;
+                if let Err(e) = self.foreground_activity() {
+                    eprintln!("[engine] back-stack resume failed: {e}");
+                }
+            } else {
+                self.begin_app_exit_anim();
+                self.launcher_mode = true;
+            }
             self.show_recents = false;
             true
         } else {
@@ -1546,6 +1833,7 @@ impl<W: Write> DeviceSession<W> {
             self.vm.unpin_root(act_handle);
             return Err(e);
         }
+        self.begin_app_enter_anim();
         self.launcher_mode = false;
         self.show_recents = false;
         self.system_screen = SystemScreen::None;
@@ -1808,7 +2096,9 @@ impl<W: Write> DeviceSession<W> {
         // shell (quick settings, sensors panel, paste) reach the app
         // before the next frame; app clipboard writes are pulled back.
         self.sync_system_services();
-        self.anim.tick_cleanup();
+        let scales = self.animation_scales();
+        self.anim
+            .tick(Instant::now(), scales, self.sensors.slow_animations);
         let clock = LocalClock::now();
 
         if self.locked {
@@ -1884,12 +2174,27 @@ impl<W: Write> DeviceSession<W> {
             }
         }
 
-        // Predictive back chevron indicator
+        // Compositor-grade snapshot transitions (Icon-to-Window Morph,
+        // Window-to-Icon Minimize, Activity Push/Pop, Unlock, Power, Theme).
+        self.apply_compositor_transitions();
+
+        // Predictive back live rounded-window preview + spring chevron pill.
         if self.anim.back_peek > 0.02 {
+            self.anim.ripples.clear();
             let (w, h) = (self.width as f32, self.height as f32);
             let p = self.anim.back_peek;
             let from_left = self.anim.back_from_left;
             if let Some(fb) = self.vm.framebuffer_mut() {
+                let live = fb.clone();
+                fb.clear(0xFF0A_0D14);
+                let s = 1.0 - 0.10 * p;
+                let dw = w * s;
+                let dh = h * s;
+                let shift = if from_left { 26.0 * p } else { -26.0 * p };
+                let dx = (w - dw) * 0.5 + shift;
+                let dy = (h - dh) * 0.5;
+                fb.blit_layer_transformed(&live, dx, dy, dw, dh, 28.0 * p, 1.0, 0.08 * p);
+
                 let cx = if from_left {
                     20.0 + p * 26.0
                 } else {
@@ -1914,6 +2219,42 @@ impl<W: Write> DeviceSession<W> {
                     2.2,
                     0xFFFFFFFF,
                 );
+            }
+        }
+
+        // Material 3 ink touch ripples
+        if !self.anim.ripples.is_empty() {
+            let now = Instant::now();
+            if let Some(fb) = self.vm.framebuffer_mut() {
+                for r in &self.anim.ripples {
+                    if let Some((rad, alpha)) = r.state_at(now) {
+                        fb.draw_ripple(r.x, r.y, rad, alpha, r.color);
+                    }
+                }
+            }
+        }
+
+        // Boot animation overlay (pulsing ring + NyawitDroid emblem fading into Home).
+        if let Some(tr) = &self.anim.boot_anim {
+            let raw = tr.raw();
+            let fade = if raw < 0.72 {
+                1.0
+            } else {
+                (1.0 - (raw - 0.72) / 0.28).clamp(0.0, 1.0)
+            };
+            let (w, h) = (self.width as f32, self.height as f32);
+            let accent = self.skin().accent;
+            if let Some(fb) = self.vm.framebuffer_mut() {
+                let bg_a = ((255.0 * fade) as u32) << 24;
+                fb.fill_rect(0.0, 0.0, w, h, bg_a | 0x000A_0D14);
+                let pulse = (raw * std::f32::consts::TAU * 1.5).sin().abs();
+                let ring_r = 34.0 + pulse * 10.0;
+                let ring_a = ((180.0 * fade) as u32) << 24;
+                fb.stroke_circle(w * 0.5, h * 0.46, ring_r, 3.0, ring_a | (accent & 0x00FF_FFFF));
+                let title = "NyawitDroid";
+                let tw = fb.measure_text(title, 20.0);
+                let fg_a = ((255.0 * fade) as u32) << 24;
+                fb.draw_text(title, (w - tw) * 0.5, h * 0.46 + 68.0, 20.0, fg_a | 0x00FF_FFFF);
             }
         }
 
@@ -2002,8 +2343,25 @@ impl<W: Write> DeviceSession<W> {
             fb.draw_text(&n.body, 42.0, h * 0.48 + 38.0, 10.5, fg_muted);
         }
 
-        // Under-display fingerprint unlock ring (shows bio match/fail feedback!)
-        let fpx = w * 0.5;
+        // Charging glow pill on lock screen when connected to power.
+        if self.sensors.battery_charging && !aod {
+            let ch_txt = format!("Charging · {}%", self.sensors.battery_pct);
+            let cw = fb.measure_text(&ch_txt, 11.5);
+            let cy = h - 134.0;
+            fb.fill_round_rect_alpha((w - cw - 24.0) * 0.5, cy - 14.0, cw + 24.0, 22.0, 11.0, 0x3322_C55E);
+            fb.stroke_round_rect((w - cw - 24.0) * 0.5, cy - 14.0, cw + 24.0, 22.0, 11.0, 1.0, 0x9922_C55E);
+            fb.draw_text(&ch_txt, (w - cw) * 0.5, cy + 1.0, 11.5, 0xFF86_EFAC);
+        }
+
+        // Under-display fingerprint unlock ring (bio match pulse / fail shake!)
+        let shake_dx = match &self.anim.bio_shake {
+            Some(tr) => {
+                let t = tr.raw();
+                (t * std::f32::consts::TAU * 3.0).sin() * 10.0 * (1.0 - t)
+            }
+            None => 0.0,
+        };
+        let fpx = w * 0.5 + shake_dx;
         let fpy = h - 92.0;
         let ring_col = match &self.sensors.bio_feedback {
             Some((ok, at)) if at.elapsed().as_secs_f32() < 1.0 => {
@@ -2039,27 +2397,125 @@ impl<W: Write> DeviceSession<W> {
         );
     }
 
-    fn draw_volume_hud(&mut self) {
-        let active = matches!(&self.volume_hud_at, Some(at) if at.elapsed().as_secs_f32() < 2.0);
-        if !active {
-            self.volume_hud_at = None;
+    fn apply_compositor_transitions(&mut self) {
+        let Some(from) = self.anim.snapshot_from.as_ref() else {
             return;
+        };
+        let (w, h) = (self.width as f32, self.height as f32);
+        let app_enter = self.anim.app_enter.as_ref().map(Transition::eased);
+        let app_exit = self.anim.app_exit.as_ref().map(Transition::eased);
+        let activity = self.anim.activity_slide.as_ref().map(Transition::eased);
+        let unlock = self.anim.unlock_fade.as_ref().map(Transition::eased);
+        let power = self.anim.power_fade.as_ref().map(Transition::eased);
+        let theme = self.anim.theme_fade.as_ref().map(Transition::eased);
+        let page_slide = self.anim.page_slide.as_ref().map(Transition::eased);
+        let page_dir = self.anim.page_from_offset;
+        let anchor = self.anim.app_anchor;
+        let forward = self.anim.activity_forward;
+        let Some(fb) = self.vm.framebuffer_mut() else {
+            return;
+        };
+
+        if let Some(p) = app_enter {
+            // Icon-to-Window Morph: zoom the new app out of the tapped icon anchor
+            // over the gently zoomed & dimmed previous screen.
+            let new_layer = fb.clone();
+            let a = anchor.unwrap_or(anim::AnchorRect {
+                x: w * 0.35,
+                y: h * 0.35,
+                w: w * 0.3,
+                h: h * 0.3,
+                radius: 26.0,
+            });
+            let bg_scale = 1.0 + 0.05 * p;
+            let bw = w * bg_scale;
+            let bh = h * bg_scale;
+            fb.blit_layer_transformed(from, (w - bw) * 0.5, (h - bh) * 0.5, bw, bh, 0.0, 1.0, 0.28 * p);
+            let dx = a.x + (0.0 - a.x) * p;
+            let dy = a.y + (0.0 - a.y) * p;
+            let dw = a.w + (w - a.w) * p;
+            let dh = a.h + (h - a.h) * p;
+            let r = a.radius * (1.0 - p);
+            let alpha = (p * 1.4).clamp(0.0, 1.0);
+            fb.blit_layer_transformed(&new_layer, dx, dy, dw, dh, r, alpha, 0.0);
+        } else if let Some(p) = app_exit {
+            // Window-to-Icon Minimize: shrink and fade previous app toward bottom-center.
+            let s = 1.0 - 0.32 * p;
+            let dw = w * s;
+            let dh = h * s;
+            let dx = (w - dw) * 0.5;
+            let dy = (h - dh) * 0.5 + 36.0 * p;
+            fb.blit_layer_transformed(from, dx, dy, dw, dh, 28.0 * p, 1.0 - p, 0.12 * p);
+        } else if let Some(p) = activity {
+            // Horizontal Android Activity Push/Pop transition.
+            let new_layer = fb.clone();
+            let dir = if forward { 1.0 } else { -1.0 };
+            let old_dx = -dir * w * 0.12 * p;
+            fb.blit_layer_transformed(from, old_dx, 0.0, w, h, 0.0, 1.0, 0.22 * p);
+            let new_dx = dir * w * 0.24 * (1.0 - p);
+            fb.blit_layer_transformed(&new_layer, new_dx, 0.0, w, h, 0.0, (p * 1.25).clamp(0.0, 1.0), 0.0);
+        } else if let Some(p) = unlock {
+            // Unlock fade + subtle scale zoom-in for Home.
+            let new_layer = fb.clone();
+            let ns = 0.94 + 0.06 * p;
+            let nw = w * ns;
+            let nh = h * ns;
+            fb.clear(0xFF05_070C);
+            fb.blit_layer_transformed(&new_layer, (w - nw) * 0.5, (h - nh) * 0.5, nw, nh, 0.0, 1.0, 0.0);
+            let ls = 1.0 + 0.04 * p;
+            let lw = w * ls;
+            let lh = h * ls;
+            fb.blit_layer_transformed(from, (w - lw) * 0.5, (h - lh) * 0.5, lw, lh, 0.0, 1.0 - p, 0.0);
+        } else if let Some(p) = power {
+            // Power screen-off shrink & fade.
+            let s = 1.0 - 0.04 * p;
+            let dw = w * s;
+            let dh = h * s;
+            fb.blit_layer_transformed(from, (w - dw) * 0.5, (h - dh) * 0.5, dw, dh, 10.0 * p, 1.0 - p, 0.45 * p);
+        } else if let Some(p) = theme {
+            // Smooth Dark <-> Light crossfade.
+            fb.blit_layer_transformed(from, 0.0, 0.0, w, h, 0.0, 1.0 - p, 0.0);
+        } else if let Some(p) = page_slide {
+            // Smooth horizontal Home page slide with icons + labels moving together.
+            let new_layer = fb.clone();
+            let old_dx = -page_dir * w * p;
+            let new_dx = page_dir * w * (1.0 - p);
+            fb.clear(0xFF0A_0D14);
+            fb.blit_layer_transformed(from, old_dx, 0.0, w, h, 0.0, 1.0, 0.0);
+            fb.blit_layer_transformed(&new_layer, new_dx, 0.0, w, h, 0.0, 1.0, 0.0);
         }
+    }
+
+    fn draw_volume_hud(&mut self) {
+        let elapsed = match &self.volume_hud_at {
+            Some(at) if at.elapsed().as_secs_f32() < 2.0 => at.elapsed().as_secs_f32(),
+            _ => {
+                self.volume_hud_at = None;
+                return;
+            }
+        };
+        let enter_t = (elapsed / 0.16).clamp(0.0, 1.0);
+        let exit_t = ((2.0 - elapsed) / 0.22).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - enter_t).powi(3);
+        let vis = ease.min(exit_t);
+        let slide_x = (1.0 - vis) * 48.0;
         let vol = self.volume_level as f32 / 15.0;
         let (w, h) = (self.width as f32, self.height as f32);
         let dark = self.dark_mode;
         let Some(fb) = self.vm.framebuffer_mut() else {
             return;
         };
-        let px = w - 54.0;
+        let px = w - 54.0 + slide_x;
         let py = (h - 190.0) * 0.5;
+        let bg_a = ((0xEE as f32 * vis) as u32) << 24;
+        let stroke_a = ((0x33 as f32 * vis) as u32) << 24;
         fb.fill_round_rect_alpha(
             px,
             py,
             40.0,
             190.0,
             20.0,
-            if dark { 0xEE181C26 } else { 0xEEF1F5F9 },
+            bg_a | if dark { 0x00181C26 } else { 0x00F1F5F9 },
         );
         fb.stroke_round_rect(
             px,
@@ -2068,7 +2524,7 @@ impl<W: Write> DeviceSession<W> {
             190.0,
             20.0,
             1.0,
-            if dark { 0x33FFFFFF } else { 0x22000000 },
+            stroke_a | if dark { 0x00FFFFFF } else { 0x00000000 },
         );
         let tx = px + 14.0;
         let ty = py + 16.0;
@@ -2095,31 +2551,57 @@ impl<W: Write> DeviceSession<W> {
     }
 
     fn draw_toast_overlay(&mut self) {
-        let active = match &self.toast {
-            Some((msg, at)) if at.elapsed().as_secs_f32() < 2.2 => Some(msg.clone()),
-            _ => None,
+        let (msg, elapsed) = match &self.toast {
+            Some((msg, at)) if at.elapsed().as_secs_f32() < 2.2 => {
+                (msg.clone(), at.elapsed().as_secs_f32())
+            }
+            _ => {
+                self.toast = None;
+                return;
+            }
         };
-        if active.is_none() {
-            self.toast = None;
-            return;
-        }
-        let msg = active.unwrap();
         let w = self.width as f32;
+        let h = self.height as f32;
         let Some(fb) = self.vm.framebuffer_mut() else {
             return;
         };
-        // Avoid overlapping both bottom controls (shutter/fingerprint) and Camera top pills.
+        // Smooth Android bottom toast: fade + rise in (180ms), fade + drop out (220ms).
+        let enter_t = (elapsed / 0.18).clamp(0.0, 1.0);
+        let exit_t = ((2.2 - elapsed) / 0.22).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - enter_t).powi(3);
+        let alpha = ease.min(exit_t);
+        let rise = (1.0 - ease) * 10.0;
         let tw = fb.measure_text(&msg, 11.5);
-        let pw = (tw + 26.0).min(w - 28.0);
+        let pw = (tw + 28.0).min(w - 28.0);
         let px = (w - pw) * 0.5;
-        let py = if self.system_screen == SystemScreen::Camera {
-            STATUS_BAR_H + 56.0
-        } else {
-            STATUS_BAR_H + 10.0
-        };
-        fb.fill_round_rect_alpha(px, py, pw, 26.0, 13.0, 0xE611_1318);
-        fb.stroke_round_rect(px, py, pw, 26.0, 13.0, 0.8, 0x33FFFFFF);
-        fb.draw_text(&msg, (w - tw) * 0.5, py + 17.0, 11.5, 0xFFFF_FFFF);
+        let py = (h - NAV_BAR_H - 44.0) + rise;
+        let bg_a = (0xEB as f32 * alpha) as u32;
+        let stroke_a = (0x33 as f32 * alpha) as u32;
+        let fg_a = (0xFF as f32 * alpha) as u32;
+        fb.fill_round_rect_alpha(
+            px,
+            py,
+            pw,
+            28.0,
+            14.0,
+            (bg_a << 24) | 0x0011_1318,
+        );
+        fb.stroke_round_rect(
+            px,
+            py,
+            pw,
+            28.0,
+            14.0,
+            0.8,
+            (stroke_a << 24) | 0x00FF_FFFF,
+        );
+        fb.draw_text(
+            &msg,
+            (w - tw) * 0.5,
+            py + 18.0,
+            11.5,
+            (fg_a << 24) | 0x00FF_FFFF,
+        );
     }
 
     fn draw_camera_frame(&mut self, clock: &LocalClock) {
@@ -3007,11 +3489,26 @@ impl<W: Write> DeviceSession<W> {
             let count = self.home_items().len();
             let pages = home::home_page_count(&layout, count);
             let (page, _) = home::clamp_home_page(&layout, count, self.apps.home_page);
-            self.apps.home_page = if dx < 0.0 {
+            let next_page = if dx < 0.0 {
                 (page + 1).min(pages - 1)
             } else {
                 page.saturating_sub(1)
             };
+            if next_page != page {
+                let scale = self
+                    .animation_scales()
+                    .effective_transition(self.sensors.slow_animations);
+                if scale > 0.001 {
+                    self.anim.snapshot_from = self.take_clean_snapshot();
+                    self.anim.page_from_offset = if dx < 0.0 { 1.0 } else { -1.0 };
+                    self.anim.page_slide = Some(Transition::start_with(
+                        260,
+                        anim::Easing::EmphasizedDecelerate,
+                        scale,
+                    ));
+                }
+                self.apps.home_page = next_page;
+            }
             return Ok(None);
         }
         // Bottom edge swipe up → Home / Recents
@@ -3047,6 +3544,15 @@ impl<W: Write> DeviceSession<W> {
         let w = self.width as f32;
         let h = self.height as f32;
         self.sensors.last_tap = Some((x, y, Instant::now()));
+        let r_scale = self
+            .animation_scales()
+            .effective_animator(self.sensors.slow_animations);
+        let r_col = if self.dark_mode {
+            0xFFFFFFFF
+        } else {
+            0xFF0F172A
+        };
+        self.anim.spawn_ripple(x, y, 30.0, r_col, r_scale);
 
         // Context menu handling
         if let Some(menu) = self.apps.context_menu.clone() {
@@ -3105,9 +3611,11 @@ impl<W: Write> DeviceSession<W> {
             let landscape = w > h;
             let target_h = if full_qs {
                 if landscape {
-                    246.0
+                    274.0
+                } else if matches!(self.skin().qs_style, gfx::skin::QsStyle::CompactTiles) {
+                    388.0f32.min(h * 0.80)
                 } else {
-                    344.0f32.min(h * 0.72)
+                    378.0f32.min(h * 0.78)
                 }
             } else {
                 (164.0 + self.shade.items.len().min(3) as f32 * 64.0).min(h * 0.78)
@@ -3134,11 +3642,21 @@ impl<W: Write> DeviceSession<W> {
                 return Ok(None);
             }
             if full_qs {
+                // Footer bar buttons (Settings / Power)
+                let footer_top = target_h - 46.0;
+                if y >= footer_top && y <= target_h - 8.0 {
+                    if x >= w - 104.0 && x <= w - 68.0 {
+                        self.open_settings();
+                    } else if x >= w - 58.0 && x <= w - 22.0 {
+                        self.toggle_power_lock();
+                    }
+                    return Ok(None);
+                }
                 let cols: usize = if landscape { 4 } else { 2 };
                 let gap = 10.0;
                 let tw = (w - 44.0 - gap * (cols - 1) as f32) / cols as f32;
                 let th = 48.0;
-                if y >= 94.0 && y <= target_h - 14.0 {
+                if y >= 94.0 && y < footer_top {
                     let row = ((y - 94.0) / (th + gap)) as usize;
                     let col = (((x - 22.0) / (tw + gap)) as usize).min(cols - 1);
                     match row * cols + col {
@@ -3300,6 +3818,7 @@ impl<W: Write> DeviceSession<W> {
             SystemScreen::Settings => {
                 let top = STATUS_BAR_H + 56.0 - self.apps.settings_scroll;
                 if self.apps.settings_page != SettingsPage::Root && y < STATUS_BAR_H + 46.0 {
+                    self.begin_activity_slide(false);
                     self.apps.settings_page = SettingsPage::Root;
                     self.apps.settings_scroll = 0.0;
                     return Ok(None);
@@ -3307,7 +3826,11 @@ impl<W: Write> DeviceSession<W> {
                 match self.apps.settings_page {
                     SettingsPage::Root => {
                         if y >= top && y < top + 336.0 {
-                            match ((y - top) / 56.0) as usize {
+                            let idx = ((y - top) / 56.0) as usize;
+                            if idx < 5 {
+                                self.begin_activity_slide(true);
+                            }
+                            match idx {
                                 0 => self.apps.settings_page = SettingsPage::Network,
                                 1 => self.apps.settings_page = SettingsPage::Display,
                                 2 => self.apps.settings_page = SettingsPage::Sound,
@@ -3366,12 +3889,25 @@ impl<W: Write> DeviceSession<W> {
                         }
                     }
                     SettingsPage::Developer => {
-                        let row = ((y - top) / 52.0) as usize;
+                        let row = ((y - top) / 48.0) as usize;
                         match row {
                             0 => self.sensors.show_fps_hud = !self.sensors.show_fps_hud,
                             1 => self.sensors.slow_animations = !self.sensors.slow_animations,
-                            2 => self.sensors.show_tap_points = !self.sensors.show_tap_points,
-                            3 => self.sensors.layout_bounds = !self.sensors.layout_bounds,
+                            2 => self.sensors.reduce_motion = !self.sensors.reduce_motion,
+                            3 => self.sensors.show_tap_points = !self.sensors.show_tap_points,
+                            4 => self.sensors.layout_bounds = !self.sensors.layout_bounds,
+                            5 => {
+                                self.sensors.window_anim_scale =
+                                    anim::next_anim_scale(self.sensors.window_anim_scale);
+                            }
+                            6 => {
+                                self.sensors.transition_anim_scale =
+                                    anim::next_anim_scale(self.sensors.transition_anim_scale);
+                            }
+                            7 => {
+                                self.sensors.animator_duration_scale =
+                                    anim::next_anim_scale(self.sensors.animator_duration_scale);
+                            }
                             _ => {}
                         }
                         self.save_state();
@@ -3664,20 +4200,24 @@ impl<W: Write> DeviceSession<W> {
         if self.system_screen == SystemScreen::Settings
             && self.apps.settings_page != SettingsPage::Root
         {
+            self.begin_activity_slide(false);
             self.apps.settings_page = SettingsPage::Root;
             self.apps.settings_scroll = 0.0;
             return Ok(());
         }
         if self.system_screen == SystemScreen::Gallery && self.apps.gallery_selected.is_some() {
+            self.begin_activity_slide(false);
             self.apps.gallery_selected = None;
             self.apps.gallery_preview = None;
             return Ok(());
         }
         if self.system_screen == SystemScreen::Notes && self.apps.note_editing.is_some() {
+            self.begin_activity_slide(false);
             self.apps.note_editing = None;
             return Ok(());
         }
         if self.system_screen != SystemScreen::None {
+            self.begin_app_exit_anim();
             self.capture_current_recent();
             self.system_screen = SystemScreen::None;
             self.webcam = None;
@@ -3714,6 +4254,9 @@ impl<W: Write> DeviceSession<W> {
     }
 
     pub fn press_home(&mut self) {
+        if !self.launcher_mode || self.system_screen != SystemScreen::None {
+            self.begin_app_exit_anim();
+        }
         self.apps.home_page = 0;
         self.background_activity();
         self.capture_current_recent();

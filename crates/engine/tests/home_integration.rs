@@ -25,7 +25,7 @@ fn home_grid_tap_opens_builtin_app() {
     session.tap(cx, cy).expect("tap clock");
     assert!(!session.is_launcher());
 
-    // Back home, tap Calc (second cell).
+    // Back home, tap Calculator (second cell).
     session.press_home();
     assert!(session.is_launcher());
     let (cx, cy) = cell(&layout, 1);
@@ -38,11 +38,11 @@ fn home_frame_draws_grid_search_and_dock() {
     let mut session = session(412, 915);
     let fb = session.draw_frame().expect("home frame").clone();
     let layout = HomeLayout::compute(412.0, 915.0);
-    // First and a later-row icon center carry icon colors (not the
-    // wallpaper): the grid is populated well beyond the old 7 icons.
+    // First and later-row icon centers carry icon colors (not the
+    // wallpaper): the grid holds the nine AOSP apps.
     // Default session is API 33, whose skin uses themed tonal icons.
     let expected = gfx::skin::AndroidSkin::for_api(33).accent_soft;
-    for index in [0, 12, 24, 29] {
+    for index in [0, 5, 8] {
         let (cx, cy) = cell(&layout, index);
         // Sample inside the icon disc, clear of the glyph strokes.
         assert_eq!(
@@ -51,7 +51,7 @@ fn home_frame_draws_grid_search_and_dock() {
             "icon {index} drawn at its cell"
         );
     }
-    // Dock slot 0 (Camera) is drawn inside the dock rect.
+    // Dock slot 0 (Phone) is drawn inside the dock rect.
     let (dx, dy) = layout.dock_slot_center(0).expect("dock slot");
     assert_eq!(fb.get_pixel((dx + 17.0) as i32, dy as i32), expected);
 }
@@ -67,7 +67,7 @@ fn dock_and_search_hit_test_through_layout() {
         .expect("tap search");
     assert!(session.apps.search_active);
 
-    // Dock slot 2 is Settings.
+    // Dock slot 2 is Browser (stock hotseat: Phone, Messages, Browser, Camera).
     let (dx, dy) = layout.dock_slot_center(2).expect("dock slot");
     session.tap(dx, dy).expect("tap dock settings");
     assert!(!session.is_launcher());
@@ -75,49 +75,73 @@ fn dock_and_search_hit_test_through_layout() {
 }
 
 #[test]
-fn shortcut_entries_open_real_surfaces() {
-    let mut session = session(412, 915);
-    let layout = HomeLayout::compute(412.0, 915.0);
-    let index_of = |label: &str| {
-        engine::home::BUILTIN_HOME_APPS
-            .iter()
-            .position(|a| a.label == label)
-            .expect("builtin label")
-    };
+fn shortcuts_live_behind_parent_apps_not_as_icons() {
+    // Like a stock AOSP launcher, Home and the drawer list only real
+    // apps: the nine AOSP apps (plus anything installed).
+    let home_items = engine::home::home_items(&[]);
+    let home_labels: Vec<&str> = home_items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(
+        home_labels,
+        [
+            "Clock",
+            "Calculator",
+            "Gallery",
+            "Phone",
+            "Messages",
+            "Browser",
+            "Camera",
+            "Files",
+            "Settings"
+        ]
+    );
+    let drawer_labels: Vec<String> = engine::render_apps::drawer_entries(&[], "")
+        .iter()
+        .map(|(label, _, _, _)| label.clone())
+        .collect();
+    for label in ["Notes", "About", "Alarms", "Timer", "Display", "All Apps"] {
+        assert!(
+            !home_labels.contains(&label),
+            "{label} must not be a home icon"
+        );
+        assert!(
+            !drawer_labels.iter().any(|l| l == label),
+            "{label} must not be a drawer icon"
+        );
+    }
 
-    // Alarms opens the Clock app on its Alarm tab.
-    let (cx, cy) = cell(&layout, index_of("Alarms"));
-    session.tap(cx, cy).expect("tap alarms");
+    // The routes behind the parent apps still work internally:
+    // Alarms opens Clock on its Alarm tab (also reachable from the
+    // Clock tab bar), Display opens Settings on its Display page
+    // (also a row on the Settings root), All Apps opens the drawer
+    // (also the swipe-up gesture).
+    let mut session = session(412, 915);
+    session.open_target_id("sys:alarms");
     assert!(!session.is_launcher());
     assert_eq!(session.apps.clock_tab, engine::app_state::ClockTab::Alarm);
 
-    // Display opens Settings on its Display page.
     session.press_home();
-    let (cx, cy) = cell(&layout, index_of("Display"));
-    session.tap(cx, cy).expect("tap display");
+    session.open_target_id("sys:display");
     assert_eq!(
         session.apps.settings_page,
         engine::app_state::SettingsPage::Display
     );
 
-    // All Apps opens the drawer.
     session.press_home();
-    let (cx, cy) = cell(&layout, index_of("All Apps"));
-    session.tap(cx, cy).expect("tap all apps");
+    session.open_target_id("sys:all-apps");
     assert!(session.apps.drawer_open);
 }
 
 #[test]
 fn small_screen_pages_to_every_entry() {
-    let mut session = session(360, 640);
-    let layout = HomeLayout::compute(360.0, 640.0);
-    assert!(layout.visible_capacity() < engine::home::BUILTIN_HOME_APPS.len());
+    let mut session = session(360, 480);
+    let layout = HomeLayout::compute(360.0, 480.0);
+    assert!(layout.visible_capacity() < engine::home::home_items(&[]).len());
 
     // Swipe left: second page. Its first cell is the entry right
-    // after the first page's capacity (History is last overall, so
-    // page two still holds real entries).
+    // after the first page's capacity, so page two still holds real
+    // AOSP apps instead of dropping them.
     session
-        .swipe(300.0, 320.0, 100.0, 320.0)
+        .swipe(300.0, 250.0, 100.0, 250.0)
         .expect("page swipe");
     assert_eq!(session.apps.home_page, 1);
     let (cx, cy) = cell(&layout, 0);
@@ -130,7 +154,7 @@ fn small_screen_pages_to_every_entry() {
 
     // Swipe right on the first page stays put.
     session
-        .swipe(100.0, 320.0, 300.0, 320.0)
+        .swipe(100.0, 250.0, 300.0, 250.0)
         .expect("swipe right");
     assert_eq!(session.apps.home_page, 0);
 }
@@ -142,8 +166,8 @@ fn long_press_uses_same_grid_geometry() {
     let (cx, cy) = cell(&layout, 2);
     session.long_press(cx, cy);
     let menu = session.apps.context_menu.as_ref().expect("context menu");
-    assert_eq!(menu.app_label, "Notes");
-    assert_eq!(menu.target_id, "sys:notes");
+    assert_eq!(menu.app_label, "Gallery");
+    assert_eq!(menu.target_id, "sys:gallery");
     assert!(!menu.is_apk);
 }
 

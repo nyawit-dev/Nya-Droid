@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use gfx::Framebuffer;
 
 /// Build an `0xAARRGGBB` color from channels.
+#[allow(dead_code)]
 pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
@@ -51,6 +52,7 @@ impl DesktopRect {
         self.y + self.h * 0.5
     }
 
+    #[allow(dead_code)]
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
@@ -191,6 +193,7 @@ impl DesktopTheme {
 /// fixed factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ZoomPreset {
+    TwentyFive,
     Fifty,
     SeventyFive,
     Hundred,
@@ -199,8 +202,10 @@ pub enum ZoomPreset {
 }
 
 impl ZoomPreset {
-    /// All presets in cycle order (smallest to largest, then Fit).
-    pub const ALL: [ZoomPreset; 4] = [
+    /// All presets in cycle order (smallest to largest, then Fit),
+    /// mirroring the iOS Simulator's scale steps (25/50/75/100/Fit).
+    pub const ALL: [ZoomPreset; 5] = [
+        ZoomPreset::TwentyFive,
         ZoomPreset::Fifty,
         ZoomPreset::SeventyFive,
         ZoomPreset::Hundred,
@@ -211,6 +216,7 @@ impl ZoomPreset {
     /// on the window and device size; see [`ZoomPreset::effective_factor`]).
     pub fn factor(self) -> Option<f32> {
         match self {
+            Self::TwentyFive => Some(0.25),
             Self::Fifty => Some(0.50),
             Self::SeventyFive => Some(0.75),
             Self::Hundred => Some(1.00),
@@ -218,10 +224,11 @@ impl ZoomPreset {
         }
     }
 
-    /// Short label for the toolbar/menu/toast: `"50%"`, `"75%"`, `"100%"`,
-    /// or `"Fit"`.
+    /// Short label for the toolbar/menu/toast: `"25%"`, `"50%"`, `"75%"`,
+    /// `"100%"`, or `"Fit"`.
     pub fn label(self) -> &'static str {
         match self {
+            Self::TwentyFive => "25%",
             Self::Fifty => "50%",
             Self::SeventyFive => "75%",
             Self::Hundred => "100%",
@@ -229,7 +236,7 @@ impl ZoomPreset {
         }
     }
 
-    /// Next preset in cycle order, wrapping from `Fit` back to 50%.
+    /// Next preset in cycle order, wrapping from `Fit` back to 25%.
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
         Self::ALL[(i + 1) % Self::ALL.len()]
@@ -345,10 +352,12 @@ impl RotationAnimation {
         Self::new_at(Instant::now(), Duration::ZERO, false)
     }
 
+    #[allow(dead_code)]
     pub fn duration(&self) -> Duration {
         self.duration
     }
 
+    #[allow(dead_code)]
     pub fn reduce_motion(&self) -> bool {
         self.reduce_motion
     }
@@ -363,6 +372,7 @@ impl RotationAnimation {
     }
 
     /// Linear progress right now.
+    #[allow(dead_code)]
     pub fn progress(&self) -> f32 {
         self.progress_at(Instant::now())
     }
@@ -408,11 +418,13 @@ impl RotationAnimation {
     }
 
     /// Convenience: just the scale at `now`.
+    #[allow(dead_code)]
     pub fn scale_at(&self, now: Instant) -> f32 {
         self.transform_at(now).scale
     }
 
     /// Convenience: just the alpha at `now`.
+    #[allow(dead_code)]
     pub fn alpha_at(&self, now: Instant) -> f32 {
         self.transform_at(now).alpha
     }
@@ -665,18 +677,20 @@ mod tests {
     #[test]
     fn zoom_presets_cycle_and_label() {
         assert_eq!(ZoomPreset::default(), ZoomPreset::Fit);
+        assert_eq!(ZoomPreset::TwentyFive.factor(), Some(0.25));
         assert_eq!(ZoomPreset::Fifty.factor(), Some(0.5));
         assert_eq!(ZoomPreset::SeventyFive.factor(), Some(0.75));
         assert_eq!(ZoomPreset::Hundred.factor(), Some(1.0));
         assert_eq!(ZoomPreset::Fit.factor(), None);
         let labels: Vec<_> = ZoomPreset::ALL.iter().map(|p| p.label()).collect();
-        assert_eq!(labels, ["50%", "75%", "100%", "Fit"]);
+        assert_eq!(labels, ["25%", "50%", "75%", "100%", "Fit"]);
         // next walks the whole cycle and wraps; prev is its inverse.
         let mut p = ZoomPreset::Fifty;
         for expected in [
             ZoomPreset::SeventyFive,
             ZoomPreset::Hundred,
             ZoomPreset::Fit,
+            ZoomPreset::TwentyFive,
             ZoomPreset::Fifty,
         ] {
             p = p.next();

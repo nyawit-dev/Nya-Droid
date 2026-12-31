@@ -5,29 +5,32 @@
 //! `xsel`, ordered by session type). PNG images are supported on macOS
 //! (`pngpaste` when present, otherwise `osascript`) and Linux
 //! (`wl-paste` / `wl-copy` or `xclip` with the `image/png` target).
-//! Windows image access is not implemented yet and honestly reports
-//! `None` / `false`.
+//! Windows image *writing* goes through a raw `CF_DIB` block built
+//! from ARGB pixels (see [`write_image_argb`]); image reading on
+//! Windows is not implemented yet and honestly reports `None`.
 //!
 //! Every failure degrades silently: reads return `None`, writes return
 //! `false`, and external helper tools are killed after a short timeout
 //! so a stuck tool can never hang the simulator.
-
-use std::time::Duration;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{Read, Write};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How long a text clipboard helper may run before it is killed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const TEXT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long an image clipboard helper may run before it is killed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on captured clipboard text; anything larger is rejected.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on a captured clipboard PNG; anything larger is rejected.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Reads text from the host clipboard.
@@ -60,6 +63,18 @@ pub fn write_image_png(png: &[u8]) -> bool {
         return false;
     }
     platform::write_image_png(png)
+}
+
+/// Writes raw `0xAARRGGBB` pixels to the host clipboard as an image
+/// (the iOS Simulator's Edit > Copy Screen). Returns `false` on any
+/// failure or on platforms without a raw-image clipboard path.
+pub fn write_image_argb(width: u32, height: u32, pixels: &[u32]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return platform::write_image_argb(width, height, pixels);
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 /// One external clipboard helper invocation.
@@ -439,6 +454,7 @@ mod platform {
     }
 
     const CF_TEXT: u32 = 1;
+    const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
 
@@ -527,9 +543,84 @@ mod platform {
         }
     }
 
-    // PNG on Windows would need CF_DIB conversion with a PNG codec,
-    // which this dependency-free module does not have. Report the
-    // limitation honestly instead of faking support.
+    /// Places a 32-bit top-down DIB (`CF_DIB`) built from raw
+    /// `0xAARRGGBB` pixels. Little-endian ARGB bytes are exactly
+    /// BGRA, which is the layout a 32bpp `BI_RGB` DIB expects, so the
+    /// pixel block is a plain memcpy — no codec needed.
+    pub fn write_image_argb(width: u32, height: u32, pixels: &[u32]) -> bool {
+        if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+            return false;
+        }
+        #[repr(C)]
+        struct BitmapInfoHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+        let header = BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: width as i32,
+            // Negative height selects top-down row order, matching the
+            // framebuffer's row-major pixels.
+            bi_height: -(height as i32),
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: (pixels.len() * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+        let header_bytes = std::mem::size_of::<BitmapInfoHeader>();
+        let total = header_bytes + pixels.len() * 4;
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, total);
+            if handle == 0 {
+                return false;
+            }
+            let dst = GlobalLock(handle);
+            if dst.is_null() {
+                let _ = GlobalFree(handle);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(
+                &header as *const BitmapInfoHeader as *const u8,
+                dst,
+                header_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                pixels.as_ptr() as *const u8,
+                dst.add(header_bytes),
+                pixels.len() * 4,
+            );
+            GlobalUnlock(handle);
+            if !open_clipboard() {
+                let _ = GlobalFree(handle);
+                return false;
+            }
+            EmptyClipboard();
+            let placed = SetClipboardData(CF_DIB, handle) != 0;
+            if !placed {
+                // Ownership only transfers to the system on success.
+                let _ = GlobalFree(handle);
+            }
+            CloseClipboard();
+            placed
+        }
+    }
+
+    // Reading a clipboard image back on Windows would need CF_DIB
+    // parsing, which this dependency-free module does not have.
+    // Report the limitation honestly instead of faking support.
     pub fn read_image_png() -> Option<Vec<u8>> {
         None
     }

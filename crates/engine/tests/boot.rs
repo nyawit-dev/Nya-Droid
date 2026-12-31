@@ -11,13 +11,13 @@ fn load(rel: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
-/// Launch the sample APK from its home-grid icon. Built-in entries
-/// come first in the merged grid, so on this 360x640 screen the
-/// installed app sits on the second home page: swipe there, then tap
-/// its cell center from the shared `HomeLayout` geometry.
+/// Launch the sample APK from its home-grid icon. The AOSP entries
+/// come first in the merged grid, then tap the installed app's cell
+/// center from the shared `HomeLayout` geometry (paging there first
+/// if the screen is too small to show it on page one).
 fn launch_sample_from_home(session: &mut engine::DeviceSession<Vec<u8>>) {
     let layout = gfx::home::HomeLayout::compute(360.0, 640.0);
-    let index = engine::home::BUILTIN_HOME_APPS.len();
+    let index = engine::home::HOME_APP_INDICES.len();
     let page = index / layout.visible_capacity();
     for _ in 0..page {
         session

@@ -1,6 +1,7 @@
 package android.app;
 
 import android.content.Context;
+import android.content.Intent;
 import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -16,8 +17,17 @@ import android.view.View;
  *  onBackPressed). `finish()` is host-notified. */
 public class Activity extends Context {
     private View contentView;
+    private Intent intent;
 
     public Activity() {
+    }
+
+    public Intent getIntent() {
+        return intent;
+    }
+
+    public void setIntent(Intent newIntent) {
+        this.intent = newIntent;
     }
 
     protected void onCreate(Bundle savedInstanceState) {

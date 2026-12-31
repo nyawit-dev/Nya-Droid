@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 mod clipboard;
 mod desktop;
+mod manager;
 mod drop_import;
 mod snapshot;
 
@@ -16,9 +17,9 @@ const USAGE: &str = "\
 nyctl - NyawitDroid Simulator CLI
 
 Usage:
-  nyctl                              open standalone NyawitDroid Simulator (no APK needed)
-  nyctl sim [options]                alias for opening standalone simulator
-  nyctl boot [file.apk]              boot standalone simulator or launch an APK
+  nyctl                              open Device Manager (create/configure devices, then run)
+  nyctl sim [options]                alias for opening Device Manager when no device is given
+  nyctl boot [file.apk]              boot a simulator directly (named --device, --instance-dir, or an APK); plain boot with no flags opens Device Manager
       --device <name>                boot a named device profile from --devices-dir
       --devices-dir <dir>            devices root dir (default: .nyawit/devices)
       --headless                     render without a window (CI; --screenshot/--frames/--tap/--script)
@@ -39,7 +40,7 @@ Usage:
   nyctl battery <pct> [charging] [--instance-dir <dir>]
   nyctl status-bar [--time HH:MM] [--reset] [--instance-dir <dir>]
   nyctl privacy reset <pkg> [--instance-dir <dir>]
-  nyctl new-window [--instance-dir <dir>]
+  nyctl new-window [--device <src>] [--devices-dir <dir>]  boot another simulator in parallel (fresh device+settings); legacy: [--instance-dir <dir>]
   nyctl snapshot save|list|restore|delete [name] [--instance-dir <dir>]
   nyctl <file.dex>                   shorthand for `run`
 ";
@@ -223,7 +224,10 @@ struct BootArgs {
     height: u32,
     frames: usize,
     tap: Option<(f32, f32)>,
-    instance_dir: String,
+    /// Explicit `--instance-dir`, if given. `None` keeps the default
+    /// instance, whose device definition lives in its own
+    /// `device.conf` next to (not inside) its `settings.conf`.
+    instance_dir: Option<String>,
 }
 
 fn parse_boot_args(args: &[String]) -> Result<BootArgs, MainError> {
@@ -240,7 +244,7 @@ fn parse_boot_args(args: &[String]) -> Result<BootArgs, MainError> {
         height: 915,
         frames: 3,
         tap: None,
-        instance_dir: ".nyawit/instances/default".to_owned(),
+        instance_dir: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -276,7 +280,7 @@ fn parse_boot_args(args: &[String]) -> Result<BootArgs, MainError> {
                     y.parse().map_err(|_| MainError::Usage)?,
                 ));
             }
-            "--instance-dir" => out.instance_dir = take_value(&mut i)?,
+            "--instance-dir" => out.instance_dir = Some(take_value(&mut i)?),
             "--headless" => out.headless = true,
             "--gpu" => out.use_gpu = true,
             _ if flag.starts_with("--") => return Err(MainError::Usage),
@@ -312,7 +316,11 @@ fn resolve_framework_bytes(explicit: &Option<String>) -> CmdResult<Option<Vec<u8
 
 fn cmd_boot(args: &[String]) -> CmdResult<()> {
     let opts = parse_boot_args(args)?;
-    let mut instance_dir = std::path::Path::new(&opts.instance_dir).to_path_buf();
+    let mut instance_dir = opts
+        .instance_dir
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(".nyawit/instances/default"));
     let mut dev_name = "Pixel 7".to_owned();
     let mut dev_api = 33u32;
     let mut dev_w = opts.width;
@@ -325,6 +333,44 @@ fn cmd_boot(args: &[String]) -> CmdResult<()> {
         dev_api = inst.api_level;
         dev_w = inst.width;
         dev_h = inst.height;
+    } else {
+        // Device definition and runtime settings are separate files
+        // in the instance dir: `device.conf` (hardware, loaded or
+        // created once here) vs `settings.conf` (session settings,
+        // owned by the engine). A stored definition wins over the
+        // built-in defaults so each instance boots as itself.
+        match device::DeviceInstance::load_from_dir(&instance_dir) {
+            Ok(rec) => {
+                dev_name = rec.name;
+                dev_api = rec.api_level;
+                dev_w = rec.width;
+                dev_h = rec.height;
+            }
+            Err(_) => {
+                let (dpi, ram_mb) = device::DevicePreset::by_name(&dev_name)
+                    .map(|p| (p.dpi, p.ram_mb))
+                    .unwrap_or((420, 8192));
+                let profile = if dev_w >= 600 {
+                    device::DeviceProfile::Tablet
+                } else if dev_w >= 400 {
+                    device::DeviceProfile::Phablet
+                } else {
+                    device::DeviceProfile::Phone
+                };
+                let record = device::DeviceInstance {
+                    name: dev_name.clone(),
+                    slug: device::slugify(&dev_name),
+                    api_level: dev_api,
+                    profile,
+                    width: dev_w,
+                    height: dev_h,
+                    dpi,
+                    ram_mb,
+                    dir: instance_dir.clone(),
+                };
+                let _ = record.save();
+            }
+        }
     }
     let framework_bytes = resolve_framework_bytes(&opts.framework)?;
 
@@ -370,6 +416,23 @@ fn cmd_boot(args: &[String]) -> CmdResult<()> {
         return Ok(());
     }
 
+    // Entry flow: a plain boot (no device, no instance, no APK, no
+    // custom size) opens the Device Manager first — devices are
+    // created/configured there and run from there, like starting
+    // from a device list instead of a single hardwired emulator.
+    if opts.device.is_none()
+        && opts.instance_dir.is_none()
+        && opts.apk.is_none()
+        && opts.width == 412
+        && opts.height == 915
+    {
+        return manager::run_manager_window(
+            std::path::PathBuf::from(&opts.devices_dir),
+            instance_dir.clone(),
+        )
+        .map_err(MainError::Failure);
+    }
+
     // Windowed standalone simulator: opens directly to SpringBoard Home Screen
     // even with zero APKs installed, or installs & launches `opts.apk` if passed.
     if let Some(apk_path) = &opts.apk {
@@ -385,29 +448,62 @@ fn cmd_boot(args: &[String]) -> CmdResult<()> {
         engine::DeviceSession::new(framework_dex, installed, dev_w, dev_h, std::io::stdout());
     session.set_device_info(dev_name, dev_api);
     session.set_instance_dir(instance_dir.clone());
+    // Materialize this instance's settings file up front so the
+    // device/settings split is visible on disk from the first boot.
+    session.save_state();
+    // Auto-start the ADB sidecar and register with the host adb
+    // server exactly like a real emulator (`host:emulator:<port>`),
+    // so the device shows up in `adb devices` / Android Studio
+    // without a manual `adb connect` first.
+    let framework_path = opts
+        .framework
+        .clone()
+        .unwrap_or_else(|| "framework/framework.dex".to_owned());
+    if let Some(adb_port) = start_adb_sidecar(
+        instance_dir.clone(),
+        std::path::PathBuf::from(framework_path),
+        session.device_name().to_owned(),
+        dev_api,
+        dev_w as i32,
+        dev_h as i32,
+    ) {
+        session.show_toast(format!(
+            "ADB emulator-{} · 127.0.0.1:{adb_port}",
+            adb_port - 1
+        ));
+    }
     session.set_webcam_enabled(true);
-    session.set_render_scale(2.0);
+    // Real DPR is applied when the window is created (see run_window);
+    // start at 1.0 instead of forcing a supersampled 2x render.
+    session.set_render_scale(1.0);
     if let Some(apk_path) = &opts.apk {
         let apk_bytes = std::fs::read(apk_path)?;
         let activity = session.launch_apk(apk_bytes)?;
         println!("launched {activity}");
     }
-    run_window(session, instance_dir, opts.use_gpu).map_err(MainError::Failure)
+    run_window(
+        session,
+        instance_dir,
+        std::path::PathBuf::from(&opts.devices_dir),
+        opts.use_gpu,
+    )
+    .map_err(MainError::Failure)
 }
 
 /// Toolbar zones left of the icon-button cluster: the device title
-/// opens the device/SDK picker, the plain "Tools" label opens the
-/// tools menu. Everything else in the strip is the icon cluster drawn
-/// by `gfx::chrome::draw_toolbar` — one slim layer, no text pills.
+/// opens the device/SDK picker, the plain "Features" label opens the
+/// features menu (named after the iOS Simulator's Features menu).
+/// Everything else in the strip is the icon cluster drawn by
+/// `gfx::chrome::draw_toolbar` — one slim layer, no text pills.
 const PICKER_ZONE_W: f64 = 118.0;
 const TOOLS_ZONE_X: f32 = 118.0;
-const TOOLS_ZONE_W: f64 = 60.0;
+const TOOLS_ZONE_W: f64 = 78.0;
 
 /// Device picker entries come from the device crate so the picker,
 /// the presented bezel/camera, and density all describe the same
 /// hardware preset.
 const DEVICE_PRESETS: &[device::DevicePreset] = device::DEVICE_PRESETS;
-const SDK_PRESETS: [(u32, &str); 6] = [
+pub(crate) const SDK_PRESETS: [(u32, &str); 6] = [
     (30, "Android 11"),
     (31, "Android 12"),
     (32, "Android 12L"),
@@ -428,7 +524,7 @@ const PICKER_ROW_H: f32 = 28.0;
 const TOOLS_X: f32 = 176.0;
 const TOOLS_W: f32 = 216.0;
 const TOOLS_ROW_H: f32 = 26.0;
-const TOOLS_ITEMS: [&str; 15] = [
+const TOOLS_ITEMS: [&str; 18] = [
     "Battery: Cycle %",
     "Battery: Toggle Charge",
     "Network: Cycle Mode",
@@ -444,6 +540,9 @@ const TOOLS_ITEMS: [&str; 15] = [
     "New Simulator Window",
     "Status Bar: Clean 09:41",
     "Reduce Motion: Toggle",
+    "Appearance: Toggle Guest",
+    "Window Theme: Toggle Host",
+    "Screenshot: Copy Screen",
 ];
 
 /// Window geometry: the single-layer `gfx::chrome` layout (one 36px
@@ -542,8 +641,12 @@ fn apply_device_preset(chrome: &mut gfx::chrome::ChromeLayout, preset: &device::
 }
 
 fn default_window_for_device(dev_w: u32, dev_h: u32, zoom: f32, show_bezel: bool) -> (u32, u32) {
-    let (w, h) =
-        gfx::chrome::ChromeLayout::window_size_for(dev_w as f32, dev_h as f32, zoom, show_bezel);
+    let (w, h) = gfx::chrome::ChromeLayout::window_size_with_rail(
+        dev_w as f32,
+        dev_h as f32,
+        zoom,
+        show_bezel,
+    );
     (w.ceil() as u32, h.ceil() as u32)
 }
 
@@ -632,6 +735,7 @@ fn compose_simulator_frame(
     hover: Option<gfx::chrome::ToolbarAction>,
     drop_active: bool,
     anim_scale: f32,
+    guest_light: bool,
 ) {
     let theme = chrome_theme(desktop_theme);
     let palette = theme.palette();
@@ -656,26 +760,35 @@ fn compose_simulator_frame(
     if show_bezel {
         active.push(gfx::chrome::ToolbarAction::Bezel);
     }
-    if theme == gfx::chrome::ChromeTheme::Light {
+    // The Theme toolbar button reflects the *guest* appearance
+    // (like the iOS Simulator's separate Toggle Appearance); the host
+    // window theme is independent and toggled from Features.
+    if guest_light {
         active.push(gfx::chrome::ToolbarAction::Theme);
     }
-    let title = format!("{device_name} ▾");
-    gfx::chrome::draw_toolbar(out, &layout.chrome, theme, &title, &active, hover);
-    // Tools menu trigger: plain toolbar text, accent when open.
+    // Draw device name without Unicode U+25BE (missing on some host fonts),
+    // followed by a crisp vector down-chevron.
+    gfx::chrome::draw_toolbar(out, &layout.chrome, theme, device_name, &active, hover);
+    let name_w = out.measure_text(device_name, 12.0);
+    let ch_x = (12.0 + name_w + 9.0).min(PICKER_ZONE_W as f32 - 10.0);
+    let ch_y = gfx::chrome::TOOLBAR_H * 0.5 + 1.0;
+    out.draw_line(ch_x - 3.5, ch_y - 2.0, ch_x, ch_y + 1.8, 1.4, palette.text_secondary);
+    out.draw_line(ch_x, ch_y + 1.8, ch_x + 3.5, ch_y - 2.0, 1.4, palette.text_secondary);
+    // Features menu trigger: plain toolbar text, accent when open.
     let tools_color = if tools_open {
         palette.accent
     } else {
         palette.text_secondary
     };
     out.draw_text(
-        "Tools",
+        "Features",
         TOOLS_ZONE_X,
         gfx::chrome::TOOLBAR_H * 0.5 + 4.5,
         12.0,
         tools_color,
     );
     if tools_open {
-        let tw = out.measure_text("Tools", 12.0);
+        let tw = out.measure_text("Features", 12.0);
         out.fill_rect(
             TOOLS_ZONE_X,
             gfx::chrome::TOOLBAR_H - 2.0,
@@ -698,6 +811,7 @@ fn compose_simulator_frame(
     if layout.host_draws_cutout() {
         gfx::chrome::draw_punch_hole(out, &scaled);
     }
+    gfx::chrome::draw_side_rail(out, &layout.chrome, theme, None);
 
     if picker_open {
         let total_h = 26.0
@@ -811,7 +925,7 @@ fn compose_simulator_frame(
     }
 }
 
-enum ActivePresenter {
+pub(crate) enum ActivePresenter {
     #[cfg(target_os = "windows")]
     Gdi(gfx::GdiPresenter),
     Gpu(Box<gfx::GpuPresenter>),
@@ -852,6 +966,10 @@ impl ActivePresenter {
 struct BootWindowApp {
     session: engine::DeviceSession<std::io::Stdout>,
     instance_dir: std::path::PathBuf,
+    /// Root holding named device definitions; "New Simulator Window"
+    /// clones the current hardware definition into a fresh device
+    /// record here so parallel windows never share settings.
+    devices_dir: std::path::PathBuf,
     presenter: Option<ActivePresenter>,
     use_gpu: bool,
     window: Option<std::sync::Arc<winit::window::Window>>,
@@ -906,7 +1024,7 @@ impl BootWindowApp {
         if let Some(win) = &self.window {
             let _ = win.request_inner_size(winit::dpi::LogicalSize::new(nw, nh));
             let dpr = win.scale_factor() as f32;
-            self.session.set_render_scale(dpr.max(2.0));
+            self.session.set_render_scale(dpr.max(1.0));
             let phys = win.inner_size();
             if let Some(p) = &mut self.presenter {
                 p.resize(phys.width, phys.height);
@@ -939,9 +1057,34 @@ impl BootWindowApp {
         self.dirty = true;
     }
 
-    fn toggle_theme(&mut self) {
+    /// Toggle only the guest appearance (the iOS Simulator's
+    /// Features > Toggle Appearance; host window theme is separate).
+    fn toggle_guest_theme(&mut self) {
         self.session.toggle_dark_mode();
+        self.dirty = true;
+    }
+
+    /// Toggle only the host window/desk theme.
+    fn toggle_host_theme(&mut self) {
         self.desktop_theme.toggle();
+        self.dirty = true;
+    }
+
+    /// Copy the current guest screen to the host clipboard as an
+    /// image (the iOS Simulator's Edit > Copy Screen).
+    fn copy_screen_to_clipboard(&mut self) {
+        let copied = match self.session.draw_frame() {
+            Ok(fb) => {
+                let (w, h, pixels) = (fb.width, fb.height, fb.pixels.clone());
+                clipboard::write_image_argb(w, h, &pixels)
+            }
+            Err(_) => false,
+        };
+        self.session.show_toast(if copied {
+            "Screen copied"
+        } else {
+            "Copy Screen failed"
+        });
         self.dirty = true;
     }
 
@@ -970,6 +1113,7 @@ impl BootWindowApp {
 fn run_window(
     session: engine::DeviceSession<std::io::Stdout>,
     instance_dir: std::path::PathBuf,
+    devices_dir: std::path::PathBuf,
     use_gpu: bool,
 ) -> Result<(), String> {
     use winit::event::{ElementState, Event, MouseButton, WindowEvent};
@@ -987,6 +1131,7 @@ fn run_window(
     let mut state = BootWindowApp {
         session,
         instance_dir,
+        devices_dir,
         presenter: None,
         use_gpu,
         window: None,
@@ -1034,7 +1179,7 @@ fn run_window(
                     Ok(window) => {
                         let window = std::sync::Arc::new(window);
                         let dpr = window.scale_factor() as f32;
-                        state.session.set_render_scale(dpr.max(2.0));
+                        state.session.set_render_scale(dpr.max(1.0));
                         let phys = window.inner_size();
                         state.presenter = match ActivePresenter::new(
                             window.clone(),
@@ -1079,7 +1224,7 @@ fn run_window(
                         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                             state
                                 .session
-                                .set_render_scale((scale_factor as f32).max(2.0));
+                                .set_render_scale((scale_factor as f32).max(1.0));
                             state.dirty = true;
                         }
                         WindowEvent::ModifiersChanged(mods) => {
@@ -1306,7 +1451,7 @@ fn run_window(
                                             6 => state.session.push_notification(
                                                 "CLI",
                                                 "Test Notification",
-                                                "Hello from Tools panel!",
+                                                "Hello from Features panel!",
                                             ),
                                             7 => state.session.shake(),
                                             8 => state.session.toggle_nav_mode(),
@@ -1323,7 +1468,36 @@ fn run_window(
                                                 state.session.save_state();
                                             }
                                             12 => {
-                                                let _ = spawn_new_simulator(&state.instance_dir);
+                                                // Clone this window's hardware
+                                                // definition into a fresh named
+                                                // device (own empty settings), so
+                                                // simulators run side by side
+                                                // without sharing state.
+                                                let src_name =
+                                                    state.session.device_name().to_owned();
+                                                let api = state.session.api_level();
+                                                let (w, h) = (
+                                                    state.session.width(),
+                                                    state.session.height(),
+                                                );
+                                                match spawn_new_device_window(
+                                                    &state.devices_dir,
+                                                    &src_name,
+                                                    api,
+                                                    w,
+                                                    h,
+                                                ) {
+                                                    Ok(name) => state
+                                                        .session
+                                                        .show_toast(format!(
+                                                            "New simulator: {name}"
+                                                        )),
+                                                    Err(e) => state
+                                                        .session
+                                                        .show_toast(format!(
+                                                            "New simulator failed: {e}"
+                                                        )),
+                                                }
                                             }
                                             13 => {
                                                 // Clean status bar for screenshots.
@@ -1344,6 +1518,9 @@ fn run_window(
                                                     "Reduce motion off"
                                                 });
                                             }
+                                            15 => state.toggle_guest_theme(),
+                                            16 => state.toggle_host_theme(),
+                                            17 => state.copy_screen_to_clipboard(),
                                             _ => {}
                                         }
                                     }
@@ -1411,7 +1588,7 @@ fn run_window(
                                             ToolbarAction::Home => state.session.press_home(),
                                             ToolbarAction::Rotate => state.rotate(),
                                             ToolbarAction::Zoom => state.cycle_zoom_preset(),
-                                            ToolbarAction::Theme => state.toggle_theme(),
+                                            ToolbarAction::Theme => state.toggle_guest_theme(),
                                             ToolbarAction::Bezel => {
                                                 state.show_bezel = !state.show_bezel;
                                                 state.sync_window_size();
@@ -1420,6 +1597,24 @@ fn run_window(
                                         }
                                     }
                                     state.dirty = true;
+                                } else if let Some(side) =
+                                    lay.chrome.side_rail_hit(wx as f32, wy as f32)
+                                {
+                                    use gfx::chrome::SideAction;
+                                    match side {
+                                        SideAction::Power => state.session.toggle_power_lock(),
+                                        SideAction::VolumeUp => state.session.volume_up(),
+                                        SideAction::VolumeDown => state.session.volume_down(),
+                                        SideAction::Rotate => state.rotate(),
+                                        SideAction::Screenshot => state.take_screenshot(),
+                                        SideAction::Back => {
+                                            let _ = state.session.press_back();
+                                        }
+                                        SideAction::Home => state.session.press_home(),
+                                        SideAction::Recents => state.session.show_recents(),
+                                    }
+                                    state.dirty = true;
+                                    return;
                                 } else {
                                     // Clickable hardware buttons on the
                                     // single bezel ring (volume left,
@@ -1655,6 +1850,14 @@ fn run_window(
                                     }
                                     KeyCode::ArrowUp => state.session.volume_up(),
                                     KeyCode::ArrowDown => state.session.volume_down(),
+                                    // Ctrl+Left/Right rotate, mirroring the
+                                    // iOS Simulator's Cmd+Left/Right.
+                                    KeyCode::ArrowLeft | KeyCode::ArrowRight
+                                        if state.modifiers.control_key() =>
+                                    {
+                                        state.rotate()
+                                    }
+                                    KeyCode::ArrowLeft | KeyCode::ArrowRight => {}
                                     KeyCode::KeyR
                                         if !state.session.apps.search_active
                                             && state.session.apps.note_editing.is_none() =>
@@ -1665,7 +1868,7 @@ fn run_window(
                                         if !state.session.apps.search_active
                                             && state.session.apps.note_editing.is_none() =>
                                     {
-                                        state.toggle_theme()
+                                        state.toggle_guest_theme()
                                     }
                                     KeyCode::KeyB
                                         if !state.session.apps.search_active
@@ -1695,6 +1898,15 @@ fn run_window(
                                             "{}%",
                                             (state.zoom * 100.0).round()
                                         ));
+                                    }
+                                    KeyCode::Digit2
+                                        if !state.session.apps.search_active
+                                            && state.session.apps.note_editing.is_none() =>
+                                    {
+                                        state.zoom_preset = desktop::ZoomPreset::TwentyFive;
+                                        state.zoom = 0.25;
+                                        state.sync_window_size();
+                                        state.session.show_toast("Zoom 25%");
                                     }
                                     KeyCode::Digit5
                                         if !state.session.apps.search_active
@@ -1774,8 +1986,8 @@ fn run_window(
                             let desired_scale = state
                                 .window
                                 .as_ref()
-                                .map(|w| (w.scale_factor() as f32).max(2.0))
-                                .unwrap_or(2.0);
+                                .map(|w| (w.scale_factor() as f32).max(1.0))
+                                .unwrap_or(1.0);
                             let safe_scale = desired_scale.min(2048.0 / max_dim).max(1.0);
                             state.session.set_render_scale(safe_scale);
                             // One punch-hole camera: when the host
@@ -1791,6 +2003,7 @@ fn run_window(
                                 }
                                 _ => None,
                             };
+                            let guest_light = !state.session.is_dark_mode();
                             match state.session.draw_frame() {
                                 Ok(screen_fb) => {
                                     compose_simulator_frame(
@@ -1806,6 +2019,7 @@ fn run_window(
                                         hover,
                                         drop_active,
                                         anim_scale,
+                                        guest_light,
                                     );
                                     if let (Some(p), Some(fb)) =
                                         (&mut state.presenter, state.composed_buf.as_ref())
@@ -1826,7 +2040,7 @@ fn run_window(
                     }
                 }
                 Event::AboutToWait => {
-                    if state.last_inbox_poll.elapsed().as_millis() >= 1000 {
+                    if state.last_inbox_poll.elapsed().as_millis() >= 200 {
                         state.last_inbox_poll = std::time::Instant::now();
                         if state.session.poll_inbox() || state.session.minute_changed() {
                             state.dirty = true;
@@ -1859,7 +2073,7 @@ fn run_window(
                         state.dirty = true;
                     } else {
                         elwt.set_control_flow(ControlFlow::WaitUntil(
-                            std::time::Instant::now() + std::time::Duration::from_millis(1500),
+                            std::time::Instant::now() + std::time::Duration::from_millis(250),
                         ));
                     }
                 }
@@ -2136,6 +2350,7 @@ fn cmd_adb(args: &[String]) -> CmdResult<()> {
         instance_dir: opts.instance_dir.into(),
         width: opts.width,
         height: opts.height,
+        api_level: 33,
     };
     eprintln!(
         "nyctl: starting ADB device on {} (connect with `adb connect {}`)",
@@ -2228,9 +2443,10 @@ fn cmd_location(args: &[String]) -> CmdResult<()> {
     let lat: f64 = lat_s.trim().parse().map_err(|_| MainError::Usage)?;
     let lon: f64 = lon_s.trim().parse().map_err(|_| MainError::Usage)?;
     let label = rest.get(1).map(|s| s.as_str()).unwrap_or("Custom");
-    let state_path = std::path::Path::new(&instance_dir).join("state.conf");
+    let load_path = engine::sensors::existing_settings_path(std::path::Path::new(&instance_dir));
+    let state_path = engine::sensors::settings_path(std::path::Path::new(&instance_dir));
     let mut sensors = engine::sensors::SensorState::default();
-    let (dark, vol) = sensors.load_from(&state_path);
+    let (dark, vol) = sensors.load_from(&load_path);
     sensors.gps_lat = lat;
     sensors.gps_lon = lon;
     sensors.gps_label = label.to_owned();
@@ -2249,9 +2465,10 @@ fn cmd_battery(args: &[String]) -> CmdResult<()> {
     let charging = rest
         .get(1)
         .is_some_and(|s| s.eq_ignore_ascii_case("charging") || s == "true");
-    let state_path = std::path::Path::new(&instance_dir).join("state.conf");
+    let load_path = engine::sensors::existing_settings_path(std::path::Path::new(&instance_dir));
+    let state_path = engine::sensors::settings_path(std::path::Path::new(&instance_dir));
     let mut sensors = engine::sensors::SensorState::default();
-    let (dark, vol) = sensors.load_from(&state_path);
+    let (dark, vol) = sensors.load_from(&load_path);
     sensors.battery_pct = pct.min(100);
     sensors.battery_charging = charging;
     sensors.save_to(&state_path, dark.unwrap_or(true), vol.unwrap_or(9));
@@ -2266,9 +2483,10 @@ fn cmd_battery(args: &[String]) -> CmdResult<()> {
 
 fn cmd_status_bar(args: &[String]) -> CmdResult<()> {
     let (instance_dir, raw) = parse_instance_flag(args);
-    let state_path = std::path::Path::new(&instance_dir).join("state.conf");
+    let load_path = engine::sensors::existing_settings_path(std::path::Path::new(&instance_dir));
+    let state_path = engine::sensors::settings_path(std::path::Path::new(&instance_dir));
     let mut sensors = engine::sensors::SensorState::default();
-    let (dark, vol) = sensors.load_from(&state_path);
+    let (dark, vol) = sensors.load_from(&load_path);
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
@@ -2299,11 +2517,222 @@ fn cmd_privacy(args: &[String]) -> CmdResult<()> {
 }
 
 fn cmd_new_window(args: &[String]) -> CmdResult<()> {
-    let (instance_dir, _) = parse_instance_flag(args);
-    spawn_new_simulator(std::path::Path::new(&instance_dir)).map_err(MainError::Failure)
+    // Device-based by default: clone a hardware definition into a
+    // fresh named device (own settings/apps/data) and boot it in a
+    // new process, so simulators run in parallel side by side.
+    // An explicit `--instance-dir` keeps the legacy behavior of
+    // spawning a window on a sibling instance directory.
+    let mut device_name: Option<String> = None;
+    let mut devices_dir = ".nyawit/devices".to_owned();
+    let mut instance_dir: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let (flag, inline_val): (&str, Option<String>) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        let take_value = |i: &mut usize| -> Result<String, MainError> {
+            if let Some(v) = &inline_val {
+                return Ok(v.clone());
+            }
+            let v = args.get(*i + 1).ok_or(MainError::Usage)?;
+            *i += 1;
+            Ok(v.clone())
+        };
+        match flag {
+            "--device" => device_name = Some(take_value(&mut i)?),
+            "--devices-dir" => devices_dir = take_value(&mut i)?,
+            "--instance-dir" => instance_dir = Some(take_value(&mut i)?),
+            _ => return Err(MainError::Usage),
+        }
+        i += 1;
+    }
+    if let Some(dir) = instance_dir {
+        spawn_sim_with_instance_dir(std::path::Path::new(&dir))
+            .map_err(MainError::Failure)?;
+        println!("new simulator window: instance-dir {dir}");
+        return Ok(());
+    }
+    let (src_name, api, w, h) = match &device_name {
+        Some(named) => {
+            let mgr = device::DeviceManager::new(&devices_dir);
+            let inst = mgr.get(named)?;
+            (inst.name, inst.api_level, inst.width, inst.height)
+        }
+        None => ("Pixel 7".to_owned(), 33, 412, 915),
+    };
+    let name = spawn_new_device_window(
+        std::path::Path::new(&devices_dir),
+        &src_name,
+        api,
+        w,
+        h,
+    )
+    .map_err(MainError::Failure)?;
+    println!("new simulator window: {name} (devices-dir {devices_dir})");
+    Ok(())
 }
 
-fn spawn_new_simulator(base_dir: &std::path::Path) -> Result<(), String> {
+/// Clone a hardware definition into a fresh named device under
+/// `devices_dir` (first free `"<name>"`, `"<name> 2"`, ...), then boot
+/// it in a new process. The new device gets its own empty settings,
+/// apps, and data, so it runs independently of every other window.
+fn spawn_new_device_window(
+    devices_dir: &std::path::Path,
+    source_name: &str,
+    api_level: u32,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let mgr = device::DeviceManager::new(devices_dir);
+    let (dpi, ram_mb) = device::DevicePreset::by_name(source_name)
+        .map(|p| (p.dpi, p.ram_mb))
+        .unwrap_or((420, 8192));
+    let profile = if width >= 600 {
+        device::DeviceProfile::Tablet
+    } else if width >= 400 {
+        device::DeviceProfile::Phablet
+    } else {
+        device::DeviceProfile::Phone
+    };
+    for n in 1..100 {
+        let name = if n == 1 {
+            source_name.to_string()
+        } else {
+            format!("{source_name} {n}")
+        };
+        match mgr.create_with_specs(&name, api_level, profile, width, height, dpi, ram_mb) {
+            Ok(inst) => {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                std::process::Command::new(exe)
+                    .args(["sim", "--device"])
+                    .arg(&inst.name)
+                    .args(["--devices-dir"])
+                    .arg(devices_dir)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                return Ok(inst.name);
+            }
+            Err(device::DeviceError::AlreadyExists(_)) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("no free simulator name near '{source_name}'"))
+}
+
+/// Host adb server port, honoring `ANDROID_ADB_SERVER_PORT`.
+fn adb_server_port() -> u16 {
+    std::env::var("ANDROID_ADB_SERVER_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5037)
+}
+
+/// First free emulator ADB port in the standard 5555..=5585 odd
+/// range (console port is always adb_port - 1, like real emulators).
+/// Returns the already-bound `TcpListener` so there is no TOCTOU race
+/// when multiple simulators launch in parallel.
+fn allocate_adb_port() -> Option<(u16, std::net::TcpListener)> {
+    (5554..=5584u16)
+        .step_by(2)
+        .map(|console| console + 1)
+        .find_map(|port| {
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .ok()
+                .map(|listener| (port, listener))
+        })
+}
+
+/// One `host:emulator:<adb_port>` notification to the host adb
+/// server (smart-socket framed), which registers this boot as
+/// `emulator-<console_port>` — the same handshake a real emulator
+/// performs so Android Studio sees the device immediately.
+fn notify_adb_server_emulator(adb_port: u16) -> bool {
+    use std::io::{Read, Write};
+    let mut stream = match std::net::TcpStream::connect(("127.0.0.1", adb_server_port())) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let payload = format!("host:emulator:{adb_port}");
+    if stream
+        .write_all(format!("{:04x}{payload}", payload.len()).as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let _ = stream.flush();
+    // OKAY = registered. FAIL = rejected this time (typically the
+    // server could not dial our adbd port yet), so the caller
+    // retries. The server may also simply close without replying
+    // ("we don't even need to send a reply"); a clean EOF right
+    // after a successful write counts as delivered.
+    let mut resp = [0u8; 4];
+    match stream.read_exact(&mut resp) {
+        Ok(()) => &resp == b"OKAY",
+        Err(e) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+    }
+}
+
+/// Start this boot's ADB device server on a free emulator port and
+/// keep notifying the host adb server for a while, so the device
+/// appears in Android Studio even if the server (or Studio itself)
+/// starts after the simulator. Set `NYAWIT_NO_ADB=1` to opt out.
+/// Returns the bound ADB port.
+fn start_adb_sidecar(
+    instance_dir: std::path::PathBuf,
+    framework_dex: std::path::PathBuf,
+    device_name: String,
+    api_level: u32,
+    width: i32,
+    height: i32,
+) -> Option<u16> {
+    if std::env::var_os("NYAWIT_NO_ADB").is_some() {
+        return None;
+    }
+    let (port, listener) = allocate_adb_port()?;
+    let config = adb::AdbConfig {
+        bind: format!("127.0.0.1:{port}"),
+        device_name,
+        framework_dex,
+        instance_dir,
+        width,
+        height,
+        api_level,
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = adb::serve_with_listener(listener, config) {
+            eprintln!("[adb] sidecar ended: {e}");
+        }
+    });
+    std::thread::spawn(move || {
+        // Wait until the sidecar listener actually accepts (a bare
+        // connect+close probe; adbd just sees a connection that ends
+        // before CNXN and moves on), so the first notification does
+        // not race the bind.
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for attempt in 0..30 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2_000));
+            }
+            if notify_adb_server_emulator(port) {
+                eprintln!("[adb] registered emulator-{} with host adb server", port - 1);
+                break;
+            }
+        }
+    });
+    Some(port)
+}
+
+/// Legacy spawn: a new window on a sibling `<parent>/sim-<pid>`
+/// instance directory (used only when `--instance-dir` is explicit).
+fn spawn_sim_with_instance_dir(base_dir: &std::path::Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let sibling = base_dir
         .parent()
@@ -2393,6 +2822,7 @@ mod chrome_shot {
             None,
             false,
             1.0,
+            true,
         );
         let fb = out.expect("composed frame");
         std::fs::write(&path, fb.encode_png().expect("png")).expect("write shot");
@@ -2554,6 +2984,7 @@ mod chrome_integration_tests {
             None,
             false,
             1.0,
+            true,
         );
         let fb = out.expect("composed frame");
         let palette = gfx::chrome::ChromeTheme::Light.palette();
@@ -2581,6 +3012,7 @@ mod chrome_integration_tests {
             None,
             false,
             1.0,
+            true,
         );
         let fb = out.expect("composed frame with picker");
         assert_eq!(

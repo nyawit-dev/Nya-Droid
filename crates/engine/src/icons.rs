@@ -95,10 +95,22 @@ pub fn draw_messages_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
 }
 
 pub fn draw_browser_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    // Crisp globe: outer sphere, curved latitude/longitude meridians (no crosshair).
     fb.stroke_circle(cx, cy, 9.8, 1.9, color);
-    fb.draw_line(cx - 9.2, cy, cx + 9.2, cy, 1.5, color);
-    fb.draw_line(cx, cy - 9.2, cx, cy + 9.2, 1.5, color);
-    fb.stroke_circle(cx, cy, 5.0, 1.3, color);
+    fb.draw_line(cx - 9.0, cy - 3.0, cx + 9.0, cy - 3.0, 1.3, color);
+    fb.draw_line(cx - 9.0, cy + 3.0, cx + 9.0, cy + 3.0, 1.3, color);
+    // Curved meridian arcs approximated with smooth segments.
+    let segs = 12;
+    for side in [-1.0f32, 1.0f32] {
+        let mut prev = (cx, cy - 9.6);
+        for i in 1..=segs {
+            let t = i as f32 / segs as f32;
+            let ang = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+            let pt = (cx + side * ang.cos() * 4.8, cy + ang.sin() * 9.6);
+            fb.draw_line(prev.0, prev.1, pt.0, pt.1, 1.4, color);
+            prev = pt;
+        }
+    }
 }
 
 pub fn draw_wifi_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
@@ -145,4 +157,46 @@ pub fn draw_bolt_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
     fb.draw_line(cx + 2.0, cy - 6.5, cx - 3.0, cy + 0.5, 2.0, color);
     fb.draw_line(cx - 3.0, cy + 0.5, cx + 2.5, cy + 0.5, 2.0, color);
     fb.draw_line(cx + 2.5, cy + 0.5, cx - 2.0, cy + 6.5, 2.0, color);
+}
+
+pub fn draw_sun_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.fill_circle(cx, cy, 3.6, color);
+    for i in 0..8 {
+        let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+        fb.draw_line(
+            cx + ang.cos() * 5.2,
+            cy + ang.sin() * 5.2,
+            cx + ang.cos() * 7.2,
+            cy + ang.sin() * 7.2,
+            1.4,
+            color,
+        );
+    }
+}
+
+pub fn draw_speaker_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.fill_round_rect(cx - 6.5, cy - 2.8, 3.8, 5.6, 1.0, color);
+    fb.draw_line(cx - 3.0, cy - 2.6, cx + 1.0, cy - 6.2, 1.8, color);
+    fb.draw_line(cx - 3.0, cy + 2.6, cx + 1.0, cy + 6.2, 1.8, color);
+    fb.draw_line(cx + 1.0, cy - 6.2, cx + 1.0, cy + 6.2, 1.8, color);
+    fb.draw_line(cx + 4.0, cy - 2.6, cx + 4.8, cy, 1.5, color);
+    fb.draw_line(cx + 4.8, cy, cx + 4.0, cy + 2.6, 1.5, color);
+}
+
+pub fn draw_code_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.draw_line(cx - 2.5, cy - 4.0, cx - 6.2, cy, 1.7, color);
+    fb.draw_line(cx - 6.2, cy, cx - 2.5, cy + 4.0, 1.7, color);
+    fb.draw_line(cx + 2.5, cy - 4.0, cx + 6.2, cy, 1.7, color);
+    fb.draw_line(cx + 6.2, cy, cx + 2.5, cy + 4.0, 1.7, color);
+    fb.draw_line(cx + 0.8, cy - 5.2, cx - 0.8, cy + 5.2, 1.5, color);
+}
+
+pub fn draw_power_icon(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.stroke_circle(cx, cy + 0.5, 5.8, 1.7, color);
+    fb.draw_line(cx, cy - 6.5, cx, cy - 0.5, 1.9, color);
+}
+
+pub fn draw_chevron_right(fb: &mut Framebuffer, cx: f32, cy: f32, color: u32) {
+    fb.draw_line(cx - 2.6, cy - 4.6, cx + 2.6, cy, 1.7, color);
+    fb.draw_line(cx + 2.6, cy, cx - 2.6, cy + 4.6, 1.7, color);
 }

@@ -252,12 +252,12 @@ pub fn draw_shade_overlay(
     let landscape = w > h;
     let target_h = if full_qs {
         if landscape {
-            246.0
+            274.0
         } else if compact {
-            // Three rows of compact tiles need a little more room.
-            356.0f32.min(h * 0.78)
+            // Three rows of compact tiles + footer.
+            388.0f32.min(h * 0.80)
         } else {
-            344.0f32.min(h * 0.72)
+            378.0f32.min(h * 0.78)
         }
     } else {
         (164.0 + shade.items.len().min(3) as f32 * 64.0).min(h * 0.78)
@@ -276,8 +276,13 @@ pub fn draw_shade_overlay(
         if dark { 0x26FFFFFF } else { 0x18000000 },
     );
 
-    let header = format!("{}  ·  {}", clock.hh_mm(), clock.short_date());
-    fb.draw_text(&header, 26.0, 36.0 + y_off, 13.0, fg);
+    let header = format!(
+        "{}  ·  {}  ·  {}%",
+        clock.hh_mm(),
+        clock.short_date(),
+        sensors.battery_pct
+    );
+    fb.draw_text(&header, 26.0, 36.0 + y_off, 12.5, fg);
     let act_lbl = if full_qs { "Done" } else { "Expand" };
     let aw = fb.measure_text(act_lbl, 12.0);
     fb.draw_text(act_lbl, w - aw - 26.0, 36.0 + y_off, 12.0, accent);
@@ -293,9 +298,9 @@ pub fn draw_shade_overlay(
         slider_r,
         if dark { 0xFF25_2B3B } else { 0xFFE2_E8F0 },
     );
-    let fill_w = ((w - 44.0) * sensors.brightness).max(28.0);
+    let fill_w = ((w - 44.0) * sensors.brightness).max(34.0);
     fb.fill_round_rect(22.0, by, fill_w, 28.0, slider_r, accent);
-    fb.fill_circle(38.0, by + 14.0, 4.5, 0xFFFFFFFF);
+    draw_sun_icon(fb, 38.0, by + 14.0, 0xFFFFFFFF);
 
     // Active-tile colors per era: compact/large-pill eras fill the
     // tile with the solid accent, tonal-pill eras use an accent_soft
@@ -464,6 +469,22 @@ pub fn draw_shade_overlay(
             );
         }
     }
+    // Full QS footer bar (Settings + Power shortcuts)
+    if full_qs {
+        let fy = target_h + y_off - 42.0;
+        let btn_bg = if dark { 0xFF23_2938 } else { 0xFFE2_E8F0 };
+        fb.fill_round_rect(w - 104.0, fy, 36.0, 28.0, 14.0, btn_bg);
+        draw_gear_icon_sm(fb, w - 86.0, fy + 14.0, fg);
+        fb.fill_round_rect(w - 58.0, fy, 36.0, 28.0, 14.0, btn_bg);
+        draw_power_icon(fb, w - 40.0, fy + 14.0, fg);
+        fb.draw_text(
+            &format!("{} · API {}", skin.era, skin.api),
+            24.0,
+            fy + 18.0,
+            10.5,
+            muted,
+        );
+    }
     // Drag handle pill at bottom of shade
     fb.fill_round_rect_alpha(
         w * 0.5 - 24.0,
@@ -485,18 +506,29 @@ pub fn draw_heads_up(
     let Some((notif, at)) = &shade.heads_up else {
         return;
     };
-    if at.elapsed().as_secs_f32() >= 3.5 {
+    let elapsed = at.elapsed().as_secs_f32();
+    if elapsed >= 3.5 {
         return;
     }
+    // Slide down with gentle overshoot (260ms), slide back up on dismiss (220ms).
+    let enter_raw = (elapsed / 0.26).clamp(0.0, 1.0);
+    let enter_e = {
+        let s = enter_raw - 1.0;
+        s * s * (2.4 * s + 1.4) + 1.0
+    };
+    let exit_t = ((3.5 - elapsed) / 0.22).clamp(0.0, 1.0);
+    let slide = enter_e.min(exit_t);
     let (_, card, border, _, fg, muted) = palette(dark);
-    let y = STATUS_BAR_H + 8.0;
+    let target_y = STATUS_BAR_H + 8.0;
+    let y = target_y - (1.0 - slide) * 76.0;
+    let card_a = ((0xF2 as f32 * exit_t) as u32) << 24;
     fb.fill_round_rect_alpha(
         12.0,
         y,
         w - 24.0,
         56.0,
         skin.notif_radius,
-        (card & 0x00FF_FFFF) | 0xF200_0000,
+        (card & 0x00FF_FFFF) | card_a,
     );
     fb.stroke_round_rect(12.0, y, w - 24.0, 56.0, skin.notif_radius, 1.0, border);
     fb.fill_circle(34.0, y + 28.0, 12.0, notif.accent);
@@ -568,19 +600,20 @@ pub fn draw_app_drawer(
 }
 
 pub fn drawer_entries(installed: &[InstalledApp], query: &str) -> Vec<(String, u32, u8, String)> {
-    let mut items: Vec<(String, u32, u8, String)> = vec![
-        ("Browser".into(), 0xFF10B981, 10, "sys:browser".into()),
-        ("Calc".into(), 0xFF14B8A6, 4, "sys:calc".into()),
-        ("Camera".into(), 0xFF1E293B, 6, "sys:camera".into()),
-        ("Clock".into(), 0xFF0EA5E9, 3, "sys:clock".into()),
-        ("Files".into(), 0xFFF59E0B, 5, "sys:files".into()),
-        ("Gallery".into(), 0xFF0284C7, 7, "sys:gallery".into()),
-        ("Messages".into(), 0xFF3B82F6, 9, "sys:messages".into()),
-        ("Notes".into(), 0xFFEAB308, 8, "sys:notes".into()),
-        ("Phone".into(), 0xFF22C55E, 11, "sys:phone".into()),
-        ("Settings".into(), 0xFF475569, 0, "sys:settings".into()),
-        ("About".into(), 0xFF0D9488, 1, "sys:about".into()),
-    ];
+    // Same AOSP app set as the home grid, from the one registry, so
+    // Home and the drawer can never drift apart.
+    let mut items: Vec<(String, u32, u8, String)> = crate::home::HOME_APP_INDICES
+        .iter()
+        .map(|&i| {
+            let a = &crate::home::BUILTIN_HOME_APPS[i];
+            (
+                a.label.to_string(),
+                a.color,
+                a.kind,
+                a.target_id.to_string(),
+            )
+        })
+        .collect();
     for app in installed {
         let lbl = app
             .info
@@ -726,10 +759,20 @@ pub fn draw_settings_hierarchical(
                 if i > 0 {
                     fb.fill_rect(card_x + 54.0, ry, card_x + card_w - 14.0, ry + 1.0, sep);
                 }
-                fb.fill_circle(card_x + 28.0, ry + 28.0, 13.0, *chip);
-                fb.fill_circle(card_x + 28.0, ry + 28.0, 4.0, 0xFFFFFFFF);
+                fb.fill_circle(card_x + 28.0, ry + 28.0, 14.0, *chip);
+                let icx = card_x + 28.0;
+                let icy = ry + 28.0;
+                match i {
+                    0 => draw_wifi_icon(fb, icx, icy - 1.5, 0xFFFFFFFF),
+                    1 => draw_sun_icon(fb, icx, icy, 0xFFFFFFFF),
+                    2 => draw_speaker_icon(fb, icx, icy, 0xFFFFFFFF),
+                    3 => draw_bolt_icon(fb, icx, icy, 0xFFFFFFFF),
+                    4 => draw_code_icon(fb, icx, icy, 0xFFFFFFFF),
+                    _ => draw_info_icon(fb, icx, icy, 0xFFFFFFFF),
+                }
                 fb.draw_text(title, card_x + 52.0, ry + 24.0, 13.5, fg);
                 fb.draw_text(sub, card_x + 52.0, ry + 41.0, 10.5, muted);
+                draw_chevron_right(fb, card_x + card_w - 20.0, icy, muted);
             }
         }
         SettingsPage::Network => {
@@ -900,23 +943,63 @@ pub fn draw_settings_hierarchical(
             );
         }
         SettingsPage::Developer => {
-            fb.fill_round_rect(card_x, top, card_w, 212.0, 22.0, card);
             let toggles = [
                 ("FPS & Status HUD", sensors.show_fps_hud),
-                ("Slow animations (0.25x)", sensors.slow_animations),
+                ("Slow animations (4x)", sensors.slow_animations),
+                ("Reduce motion", sensors.reduce_motion),
                 ("Show tap points", sensors.show_tap_points),
                 ("Show layout bounds", sensors.layout_bounds),
             ];
+            let scales = [
+                (
+                    "Window animation scale",
+                    crate::anim::format_anim_scale(sensors.window_anim_scale),
+                ),
+                (
+                    "Transition animation scale",
+                    crate::anim::format_anim_scale(sensors.transition_anim_scale),
+                ),
+                (
+                    "Animator duration scale",
+                    crate::anim::format_anim_scale(sensors.animator_duration_scale),
+                ),
+            ];
+            let total_rows = toggles.len() + scales.len();
+            fb.fill_round_rect(card_x, top, card_w, total_rows as f32 * 48.0 + 4.0, 22.0, card);
             for (i, (label, on)) in toggles.iter().enumerate() {
-                let ry = top + i as f32 * 52.0;
+                let ry = top + i as f32 * 48.0;
                 if i > 0 {
                     fb.fill_rect(card_x + 18.0, ry, card_x + card_w - 18.0, ry + 1.0, sep);
                 }
-                fb.draw_text(label, card_x + 18.0, ry + 32.0, 13.0, fg);
-                draw_m3_switch(fb, card_x + card_w - 60.0, ry + 14.0, *on, accent);
+                fb.draw_text(label, card_x + 18.0, ry + 29.0, 12.5, fg);
+                draw_m3_switch(fb, card_x + card_w - 60.0, ry + 12.0, *on, accent);
+            }
+            for (j, (label, val)) in scales.iter().enumerate() {
+                let i = toggles.len() + j;
+                let ry = top + i as f32 * 48.0;
+                fb.fill_rect(card_x + 18.0, ry, card_x + card_w - 18.0, ry + 1.0, sep);
+                fb.draw_text(label, card_x + 18.0, ry + 29.0, 12.5, fg);
+                let vw = fb.measure_text(val, 12.0);
+                let pill_w = (vw + 24.0).max(46.0);
+                let pill_x = card_x + card_w - 18.0 - pill_w;
+                fb.fill_round_rect(
+                    pill_x,
+                    ry + 12.0,
+                    pill_w,
+                    24.0,
+                    12.0,
+                    if dark { 0xFF23_2938 } else { 0xFFE2_E8F0 },
+                );
+                fb.draw_text(val, pill_x + (pill_w - vw) * 0.5, ry + 28.0, 12.0, accent);
             }
             let meta = format!("API {api} · {}×{} · GDI/wgpu", res.0, res.1);
-            fb.draw_text(&meta, card_x + 14.0, top + 236.0, 11.0, muted);
+            fb.draw_text(
+                &meta,
+                card_x + 14.0,
+                top + total_rows as f32 * 48.0 + 24.0,
+                11.0,
+                muted,
+            );
         }
     }
 }
