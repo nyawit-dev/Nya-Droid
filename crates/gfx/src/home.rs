@@ -14,6 +14,7 @@
 //! - The grid area sits between the glance widget and the search pill +
 //!   dock, and only fully visible rows are drawn or tappable.
 
+use super::skin::{mix_argb, with_alpha, AndroidSkin};
 use super::Framebuffer;
 
 /// Whether a home-screen entry ships with the system or was installed.
@@ -314,22 +315,51 @@ where
     drawn
 }
 
-/// Draw the search pill and dock backing (glass, one layer each) with
-/// theme-correct colors. Icons/labels for dock slots are the caller's,
-/// positioned via [`HomeLayout::dock_slot_center`].
-pub fn draw_search_and_dock(fb: &mut Framebuffer, layout: &HomeLayout, dark: bool, query: &str) {
-    let glass = if dark { 0x2EFF_FFFF } else { 0xA6FF_FFFF };
-    let border = if dark { 0x44FF_FFFF } else { 0x400F_172A };
+/// Draw the search pill and dock backing in the era skin's language.
+///
+/// The search pill is a tonal container: `skin.accent_soft` darkened
+/// on dark wallpapers, lightened on light ones, with the era corner
+/// radius (`skin.tile_radius`, clamped to a pill) and an accent
+/// magnifier. The dock gets a glass backing only when
+/// `skin.dock_glass` (Android 12+); on Android 11 the dock icons
+/// float directly on the wallpaper with no container. Icons/labels
+/// for dock slots are the caller's, positioned via
+/// [`HomeLayout::dock_slot_center`].
+pub fn draw_search_and_dock(
+    fb: &mut Framebuffer,
+    layout: &HomeLayout,
+    dark: bool,
+    query: &str,
+    skin: &AndroidSkin,
+) {
     let fg = home_label_color(dark);
     let muted = if dark { 0xB3FF_FFFF } else { 0x990F_172A };
+    // Tonal container derived from the era accent_soft, kept readable
+    // against the label color in both themes.
+    let pill_fill = if dark {
+        with_alpha(mix_argb(skin.accent_soft, 0xFF00_0000, 0.62), 0xE6)
+    } else {
+        with_alpha(mix_argb(skin.accent_soft, 0xFFFF_FFFF, 0.30), 0xF2)
+    };
+    let pill_border = with_alpha(skin.accent, if dark { 0x66 } else { 0x4D });
+    let magnifier = if dark {
+        mix_argb(skin.accent, 0xFFFF_FFFF, 0.35)
+    } else {
+        skin.accent
+    };
 
     let s = layout.search;
-    fb.fill_round_rect_alpha(s.x, s.y, s.w, s.h, s.h * 0.5, glass);
-    fb.stroke_round_rect(s.x, s.y, s.w, s.h, s.h * 0.5, 0.9, border);
-    // Magnifier glyph.
+    let pill_radius = skin.tile_radius.clamp(10.0, s.h * 0.5);
+    if !skin.dock_glass {
+        // Android 11 search bar floats with a soft drop shadow.
+        fb.fill_round_rect_alpha(s.x, s.y + 3.0, s.w, s.h, pill_radius, 0x3300_0000);
+    }
+    fb.fill_round_rect_alpha(s.x, s.y, s.w, s.h, pill_radius, pill_fill);
+    fb.stroke_round_rect(s.x, s.y, s.w, s.h, pill_radius, 0.9, pill_border);
+    // Magnifier glyph in the era accent.
     let (mx, my) = (s.x + 22.0, s.center_y());
-    fb.stroke_circle(mx, my, 6.0, 1.8, fg);
-    fb.draw_line(mx + 4.5, my + 4.5, mx + 9.0, my + 9.0, 1.8, fg);
+    fb.stroke_circle(mx, my, 6.0, 1.8, magnifier);
+    fb.draw_line(mx + 4.5, my + 4.5, mx + 9.0, my + 9.0, 1.8, magnifier);
     let text = if query.is_empty() {
         "Search apps"
     } else {
@@ -338,9 +368,20 @@ pub fn draw_search_and_dock(fb: &mut Framebuffer, layout: &HomeLayout, dark: boo
     let color = if query.is_empty() { muted } else { fg };
     fb.draw_text(text, s.x + 40.0, s.center_y() + 4.5, 12.5, color);
 
+    if !skin.dock_glass {
+        // Android 11: no dock container at all.
+        return;
+    }
     let d = layout.dock;
-    fb.fill_round_rect_alpha(d.x, d.y, d.w, d.h, 24.0, glass);
-    fb.stroke_round_rect(d.x, d.y, d.w, d.h, 24.0, 0.9, border);
+    let dock_radius = (skin.tile_radius + 4.0).clamp(16.0, 28.0);
+    let dock_glass = if dark {
+        with_alpha(mix_argb(skin.accent_soft, 0xFF00_0000, 0.72), 0x66)
+    } else {
+        with_alpha(mix_argb(skin.accent_soft, 0xFFFF_FFFF, 0.55), 0xB3)
+    };
+    let dock_border = if dark { 0x44FF_FFFF } else { 0x400F_172A };
+    fb.fill_round_rect_alpha(d.x, d.y, d.w, d.h, dock_radius, dock_glass);
+    fb.stroke_round_rect(d.x, d.y, d.w, d.h, dock_radius, 0.9, dock_border);
 }
 
 #[cfg(test)]
@@ -476,6 +517,36 @@ mod tests {
         // Dark theme: white text; light theme: near-black text.
         assert_eq!(home_label_color(true), 0xFFFF_FFFF);
         assert_eq!(home_label_color(false), 0xFF0F_172A);
+    }
+
+    #[test]
+    fn dock_glass_only_from_android_12() {
+        let layout = HomeLayout::compute(412.0, 915.0);
+        let render = |api: u32| {
+            let mut fb = Framebuffer::new(412, 915, 0xFF10_1826);
+            draw_search_and_dock(&mut fb, &layout, true, "", &AndroidSkin::for_api(api));
+            fb
+        };
+        let dock_center = (layout.dock.center_x() as i32, layout.dock.center_y() as i32);
+        // Android 11: dock area stays bare wallpaper.
+        let fb11 = render(30);
+        assert_eq!(fb11.get_pixel(dock_center.0, dock_center.1), 0xFF10_1826);
+        // Android 12+: glass backing paints the dock area.
+        let fb12 = render(31);
+        assert_ne!(fb12.get_pixel(dock_center.0, dock_center.1), 0xFF10_1826);
+        // Search pill is painted in both eras, with different colors.
+        let search_center = (
+            layout.search.center_x() as i32,
+            layout.search.center_y() as i32,
+        );
+        assert_ne!(
+            fb11.get_pixel(search_center.0, search_center.1),
+            0xFF10_1826
+        );
+        assert_ne!(
+            fb11.get_pixel(search_center.0, search_center.1),
+            fb12.get_pixel(search_center.0, search_center.1)
+        );
     }
 
     #[test]

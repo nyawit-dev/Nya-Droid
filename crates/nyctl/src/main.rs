@@ -403,12 +403,24 @@ const PICKER_ZONE_W: f64 = 118.0;
 const TOOLS_ZONE_X: f32 = 118.0;
 const TOOLS_ZONE_W: f64 = 60.0;
 
-const DEVICE_PRESETS: [(&str, u32, u32, f32); 3] = [
-    ("Pixel 7", 412, 915, 0.72),
-    ("Pixel 9 Pro", 428, 952, 0.70),
-    ("Pixel Tablet", 800, 1280, 0.52),
+/// Device picker entries come from the device crate so the picker,
+/// the presented bezel/camera, and density all describe the same
+/// hardware preset.
+const DEVICE_PRESETS: &[device::DevicePreset] = device::DEVICE_PRESETS;
+const SDK_PRESETS: [(u32, &str); 6] = [
+    (30, "Android 11"),
+    (31, "Android 12"),
+    (32, "Android 12L"),
+    (33, "Android 13"),
+    (34, "Android 14"),
+    (35, "Android 15"),
 ];
-const SDK_PRESETS: [(u32, &str); 3] = [(33, "Android 13"), (34, "Android 14"), (35, "Android 15")];
+
+/// Window zoom that shows a preset at a sensible on-screen height
+/// (compact phones a little larger, tablets shrunk to fit).
+fn preset_zoom(preset: &device::DevicePreset) -> f32 {
+    (660.0 / preset.height as f32).clamp(0.45, 0.9)
+}
 const PICKER_X: f32 = 10.0;
 const PICKER_Y: f32 = gfx::chrome::TOOLBAR_H + 6.0;
 const PICKER_W: f32 = 224.0;
@@ -440,6 +452,9 @@ const TOOLS_ITEMS: [&str; 15] = [
 struct SimulatorLayout {
     chrome: gfx::chrome::ChromeLayout,
     dev_w: u32,
+    /// Active hardware preset whose bezel/corner/camera proportions
+    /// were applied to `chrome`, if the device matches a preset.
+    preset: Option<&'static device::DevicePreset>,
 }
 
 impl SimulatorLayout {
@@ -455,7 +470,11 @@ impl SimulatorLayout {
     /// guest status bar must not draw its own (exactly one camera).
     /// Tablets have no centered cutout even in portrait.
     fn host_draws_cutout(&self) -> bool {
-        self.chrome.punch_hole.is_some() && self.dev_w < 600
+        let preset_has_camera = !matches!(
+            self.preset.map(|preset| preset.camera),
+            Some(device::CameraCutout::None)
+        );
+        preset_has_camera && self.chrome.punch_hole.is_some() && self.dev_w < 600
     }
 }
 
@@ -465,17 +484,61 @@ fn compute_layout_fit(
     dev_w: u32,
     dev_h: u32,
     show_bezel: bool,
+    preset: Option<&'static device::DevicePreset>,
 ) -> SimulatorLayout {
-    SimulatorLayout {
-        chrome: gfx::chrome::ChromeLayout::compute(
-            win_w as f32,
-            win_h as f32,
-            dev_w as f32,
-            dev_h as f32,
-            show_bezel,
-        ),
-        dev_w,
+    let mut chrome = gfx::chrome::ChromeLayout::compute(
+        win_w as f32,
+        win_h as f32,
+        dev_w as f32,
+        dev_h as f32,
+        show_bezel,
+    );
+    if let Some(preset) = preset {
+        apply_device_preset(&mut chrome, preset);
     }
+    SimulatorLayout {
+        chrome,
+        dev_w,
+        preset,
+    }
+}
+
+/// Bend the baseline chrome toward one device preset without
+/// touching `ChromeLayout::compute`: the bezel ring grows/shrinks
+/// around the (unchanged) guest screen, the screen corner radius is
+/// scaled, and the punch-hole moves left or disappears per preset.
+/// Landscape and bezel-off layouts keep no host cutout.
+fn apply_device_preset(chrome: &mut gfx::chrome::ChromeLayout, preset: &device::DevicePreset) {
+    if chrome.bezel_thickness <= 0.0 {
+        return;
+    }
+    let thickness = (chrome.bezel_thickness * preset.bezel_scale).clamp(4.0, 18.0);
+    let delta = thickness - chrome.bezel_thickness;
+    chrome.bezel.x -= delta;
+    chrome.bezel.y -= delta;
+    chrome.bezel.w += delta * 2.0;
+    chrome.bezel.h += delta * 2.0;
+    chrome.bezel_thickness = thickness;
+    chrome.screen_radius = (chrome.screen_radius * preset.corner_scale)
+        .clamp(4.0, chrome.screen.w.min(chrome.screen.h) * 0.25);
+    chrome.bezel_radius = chrome.screen_radius + thickness;
+
+    let portrait = chrome.screen.h > chrome.screen.w;
+    chrome.punch_hole = match preset.camera {
+        device::CameraCutout::None => None,
+        device::CameraCutout::Center if portrait => chrome.punch_hole.or(Some((
+            chrome.screen.center_x(),
+            chrome.screen.y + 14.0,
+            5.0,
+        ))),
+        device::CameraCutout::Left if portrait => {
+            let (_, cy, r) = chrome
+                .punch_hole
+                .unwrap_or((0.0, chrome.screen.y + 14.0, 5.0));
+            Some((chrome.screen.x + chrome.screen.w * 0.09, cy, r))
+        }
+        _ => None,
+    };
 }
 
 fn default_window_for_device(dev_w: u32, dev_h: u32, zoom: f32, show_bezel: bool) -> (u32, u32) {
@@ -632,7 +695,7 @@ fn compose_simulator_frame(
         scaled.screen.h,
         scaled.screen_radius,
     );
-    if layout.dev_w < 600 {
+    if layout.host_draws_cutout() {
         gfx::chrome::draw_punch_hole(out, &scaled);
     }
 
@@ -657,8 +720,8 @@ fn compose_simulator_frame(
             palette.text_secondary,
         );
         let mut y = PICKER_Y + 26.0;
-        for (name, w, h, _zoom) in DEVICE_PRESETS {
-            let dim = format!("{w}×{h}");
+        for preset in DEVICE_PRESETS {
+            let dim = format!("{}×{} {}dpi", preset.width, preset.height, preset.dpi);
             gfx::chrome::draw_menu_row(
                 out,
                 theme,
@@ -668,9 +731,9 @@ fn compose_simulator_frame(
                     w: PICKER_W,
                     h: PICKER_ROW_H,
                 },
-                name,
+                preset.name,
                 &dim,
-                name == device_name,
+                preset.name == device_name,
             );
             y += PICKER_ROW_H;
         }
@@ -814,6 +877,9 @@ struct BootWindowApp {
     drop_overlay: desktop::DropOverlay,
     reduce_motion: bool,
     rotation_anim: Option<desktop::RotationAnimation>,
+    /// Hardware preset chosen in the picker (or matched from the
+    /// boot device name); drives bezel/corner/camera proportions.
+    active_preset: Option<&'static device::DevicePreset>,
 }
 
 impl BootWindowApp {
@@ -824,6 +890,7 @@ impl BootWindowApp {
             self.session.width(),
             self.session.height(),
             self.show_bezel,
+            self.active_preset,
         )
     }
 
@@ -909,7 +976,12 @@ fn run_window(
     use winit::event_loop::{ControlFlow, EventLoop};
     use winit::keyboard::{KeyCode, PhysicalKey};
 
-    let init_zoom = if session.width() >= 600 { 0.52 } else { 0.72 };
+    let active_preset = device::DevicePreset::by_name(session.device_name());
+    let init_zoom = match active_preset {
+        Some(preset) => preset_zoom(preset),
+        None if session.width() >= 600 => 0.52,
+        None => 0.72,
+    };
     let (init_w, init_h) =
         default_window_for_device(session.width(), session.height(), init_zoom, true);
     let mut state = BootWindowApp {
@@ -938,6 +1010,7 @@ fn run_window(
         drop_overlay: desktop::DropOverlay::new(),
         reduce_motion: std::env::var_os("NYAWIT_REDUCE_MOTION").is_some(),
         rotation_anim: None,
+        active_preset,
     };
 
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
@@ -1289,17 +1362,21 @@ fn run_window(
                                         {
                                             let idx = ((wy - py_dev as f64) / PICKER_ROW_H as f64)
                                                 as usize;
-                                            if let Some(&(name, dw, dh, dz)) =
-                                                DEVICE_PRESETS.get(idx)
-                                            {
+                                            if let Some(preset) = DEVICE_PRESETS.get(idx).copied() {
                                                 let api = state.session.api_level();
-                                                state.session.set_device_info(name, api);
-                                                state.session.set_size(dw, dh);
-                                                state.zoom = dz;
+                                                state.active_preset =
+                                                    device::DevicePreset::by_name(preset.name);
+                                                state.session.set_device_info(preset.name, api);
+                                                state.session.set_size(preset.width, preset.height);
+                                                state.zoom = preset_zoom(&preset);
                                                 state.sync_window_size();
-                                                state
-                                                    .session
-                                                    .show_toast(format!("{name} ({dw}×{dh})"));
+                                                state.session.show_toast(format!(
+                                                    "{} ({}×{}, {} dpi)",
+                                                    preset.name,
+                                                    preset.width,
+                                                    preset.height,
+                                                    preset.dpi
+                                                ));
                                             }
                                         } else if wy >= py_sdk as f64
                                             && wy
@@ -2291,9 +2368,17 @@ mod chrome_shot {
             return;
         };
         let mut screen = gfx::Framebuffer::new_hidpi(412, 915, 2.0, 0xFF101828);
-        screen.fill_aurora_wallpaper(true);
+        let skin = gfx::skin::AndroidSkin::for_api(35);
+        screen.fill_skin_wallpaper(true, &skin, 0);
         screen.draw_text("9:41", 24.0, 34.0, 15.0, 0xFFFFFFFF);
-        let layout = super::compute_layout_fit(460, 820, 412, 915, true);
+        let layout = super::compute_layout_fit(
+            460,
+            820,
+            412,
+            915,
+            true,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         let mut out = None;
         super::compose_simulator_frame(
             &mut out,
@@ -2321,7 +2406,14 @@ mod chrome_integration_tests {
     #[test]
     fn layout_is_one_slim_chrome_layer() {
         let (win_w, win_h) = default_window_for_device(412, 915, 0.72, true);
-        let layout = compute_layout_fit(win_w, win_h, 412, 915, true);
+        let layout = compute_layout_fit(
+            win_w,
+            win_h,
+            412,
+            915,
+            true,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         // One 36px toolbar strip, slim proportional bezel (not the
         // old 16px pad plus inner ring), screen inside the bezel.
         assert_eq!(layout.chrome.toolbar.h, gfx::chrome::TOOLBAR_H);
@@ -2336,21 +2428,49 @@ mod chrome_integration_tests {
 
     #[test]
     fn bezel_off_and_tablet_have_no_host_camera() {
-        let bare = compute_layout_fit(460, 820, 412, 915, false);
+        let bare = compute_layout_fit(
+            460,
+            820,
+            412,
+            915,
+            false,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         assert_eq!(bare.chrome.bezel_thickness, 0.0);
         assert!(!bare.host_draws_cutout(), "guest owns the cutout");
 
         let (win_w, win_h) = default_window_for_device(800, 1280, 0.52, true);
-        let tablet = compute_layout_fit(win_w, win_h, 800, 1280, true);
+        let tablet = compute_layout_fit(
+            win_w,
+            win_h,
+            800,
+            1280,
+            true,
+            device::DevicePreset::by_name("Pixel Tablet"),
+        );
         assert!(!tablet.host_draws_cutout(), "no tablet punch-hole");
 
-        let landscape = compute_layout_fit(900, 500, 915, 412, true);
+        let landscape = compute_layout_fit(
+            900,
+            500,
+            915,
+            412,
+            true,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         assert!(!landscape.host_draws_cutout());
     }
 
     #[test]
     fn toolbar_icon_buttons_hit_test() {
-        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        let layout = compute_layout_fit(
+            460,
+            820,
+            412,
+            915,
+            true,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         for action in gfx::chrome::ToolbarAction::ALL {
             let rect = layout.chrome.toolbar_button(action);
             assert_eq!(
@@ -2369,7 +2489,14 @@ mod chrome_integration_tests {
 
     #[test]
     fn guest_point_maps_and_clamps_live_drag() {
-        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        let layout = compute_layout_fit(
+            460,
+            820,
+            412,
+            915,
+            true,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         let screen = layout.chrome.screen;
         let (gx, gy) = guest_point(
             &layout,
@@ -2403,8 +2530,16 @@ mod chrome_integration_tests {
     #[test]
     fn compose_draws_toolbar_bezel_and_one_camera() {
         let mut screen = gfx::Framebuffer::new(412, 915, 0xFFEB_F1FF);
-        screen.fill_aurora_wallpaper(false);
-        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        let skin = gfx::skin::AndroidSkin::for_api(33);
+        screen.fill_skin_wallpaper(false, &skin, 0);
+        let layout = compute_layout_fit(
+            460,
+            820,
+            412,
+            915,
+            true,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         let mut out = None;
         compose_simulator_frame(
             &mut out,
@@ -2455,8 +2590,72 @@ mod chrome_integration_tests {
     }
 
     #[test]
+    fn device_presets_change_bezel_corner_and_camera() {
+        let layout_for = |name: &str| {
+            let preset = device::DevicePreset::by_name(name).expect("preset");
+            let zoom = preset_zoom(preset);
+            let (win_w, win_h) = default_window_for_device(preset.width, preset.height, zoom, true);
+            compute_layout_fit(
+                win_w,
+                win_h,
+                preset.width,
+                preset.height,
+                true,
+                Some(preset),
+            )
+        };
+
+        let compact = layout_for("Compact Phone");
+        let pixel7 = layout_for("Pixel 7");
+        let pixel9 = layout_for("Pixel 9 Pro");
+        let tablet = layout_for("Pixel Tablet");
+
+        // Each device keeps its own silhouette.
+        assert!(compact.chrome.bezel_thickness > pixel7.chrome.bezel_thickness);
+        assert!(pixel9.chrome.bezel_thickness < pixel7.chrome.bezel_thickness);
+        assert!(pixel9.chrome.screen_radius > pixel7.chrome.screen_radius);
+        assert!(compact.chrome.screen_radius < pixel7.chrome.screen_radius);
+
+        // Camera placement follows the preset.
+        let (compact_cx, _, _) = compact.chrome.punch_hole.expect("compact camera");
+        assert!(compact_cx < compact.chrome.screen.center_x());
+        assert!(compact.host_draws_cutout());
+        let (pixel7_cx, _, _) = pixel7.chrome.punch_hole.expect("pixel 7 camera");
+        assert!((pixel7_cx - pixel7.chrome.screen.center_x()).abs() < 0.01);
+        assert_eq!(tablet.chrome.punch_hole, None);
+        assert!(!tablet.host_draws_cutout());
+
+        // Picker data is the device crate's preset list, with a
+        // sensible zoom per device (tablet shrunk most).
+        assert_eq!(DEVICE_PRESETS.len(), device::DEVICE_PRESETS.len());
+        assert!(preset_zoom(&DEVICE_PRESETS[0]) > preset_zoom(&DEVICE_PRESETS[3]));
+    }
+
+    #[test]
+    fn sdk_presets_cover_android_11_through_15() {
+        assert_eq!(
+            SDK_PRESETS,
+            [
+                (30, "Android 11"),
+                (31, "Android 12"),
+                (32, "Android 12L"),
+                (33, "Android 13"),
+                (34, "Android 14"),
+                (35, "Android 15"),
+            ]
+        );
+    }
+
+    #[test]
     fn scaled_layout_shrinks_around_device_center() {
-        let layout = compute_layout_fit(460, 820, 412, 915, true);
+        let layout = compute_layout_fit(
+            460,
+            820,
+            412,
+            915,
+            true,
+            device::DevicePreset::by_name("Pixel 7"),
+        );
         let scaled = scaled_chrome_layout(&layout.chrome, 0.9);
         assert!(scaled.screen.w < layout.chrome.screen.w);
         assert!((scaled.bezel.center_x() - layout.chrome.bezel.center_x()).abs() < 0.01);

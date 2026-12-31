@@ -16,6 +16,7 @@ pub mod home;
 pub mod present;
 #[cfg(target_os = "windows")]
 pub mod present_gdi;
+pub mod skin;
 pub use gles::{GlesContext, ShaderStage, Vertex2D};
 pub use present::GpuPresenter;
 #[cfg(target_os = "windows")]

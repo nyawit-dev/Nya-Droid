@@ -40,9 +40,10 @@ fn home_frame_draws_grid_search_and_dock() {
     let layout = HomeLayout::compute(412.0, 915.0);
     // First and a later-row icon center carry icon colors (not the
     // wallpaper): the grid is populated well beyond the old 7 icons.
+    // Default session is API 33, whose skin uses themed tonal icons.
+    let expected = gfx::skin::AndroidSkin::for_api(33).accent_soft;
     for index in [0, 12, 24, 29] {
         let (cx, cy) = cell(&layout, index);
-        let expected = engine::home::BUILTIN_HOME_APPS[index].color;
         // Sample inside the icon disc, clear of the glyph strokes.
         assert_eq!(
             fb.get_pixel((cx + layout.icon_radius - 3.0) as i32, cy as i32),
@@ -52,10 +53,7 @@ fn home_frame_draws_grid_search_and_dock() {
     }
     // Dock slot 0 (Camera) is drawn inside the dock rect.
     let (dx, dy) = layout.dock_slot_center(0).expect("dock slot");
-    assert_eq!(
-        fb.get_pixel((dx + 17.0) as i32, dy as i32),
-        engine::home::BUILTIN_HOME_APPS[engine::home::DOCK_HOME_INDICES[0]].color
-    );
+    assert_eq!(fb.get_pixel((dx + 17.0) as i32, dy as i32), expected);
 }
 
 #[test]

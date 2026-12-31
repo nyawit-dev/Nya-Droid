@@ -10,6 +10,7 @@ use gfx::chrome::{
     draw_toolbar, ChromeLayout, ChromeRect, ChromeTheme, StatusBarState, ToolbarAction,
 };
 use gfx::home::{draw_home_grid, draw_search_and_dock, merge_home_items, HomeLayout};
+use gfx::skin::{draw_icon_shape, AndroidSkin};
 use gfx::Framebuffer;
 
 fn main() {
@@ -30,13 +31,15 @@ fn main() {
     let (win_w, win_h) = ChromeLayout::window_size_for(dev_w, dev_h, 0.78, true);
     let layout = ChromeLayout::compute(win_w, win_h, dev_w, dev_h, true);
 
-    // Guest home screen at native size.
+    // Guest home screen at native size, in the Android 13 era skin.
+    let skin = AndroidSkin::for_api(33);
     let mut guest = Framebuffer::new(dev_w as u32, dev_h as u32, 0xFF10_1826);
-    guest.fill_aurora_wallpaper(guest_dark);
+    guest.fill_skin_wallpaper(guest_dark, &skin, 0);
     draw_status_bar(
         &mut guest,
         dev_w,
         &StatusBarState {
+            api_level: skin.api,
             time: "09:41",
             network_label: None,
             battery_pct: 82,
@@ -75,16 +78,16 @@ fn main() {
                     0
                 })
                 % palette.len()];
-            fb.fill_circle(cx, cy, r, color);
+            draw_icon_shape(fb, cx, cy, r, color, &skin);
             let initial: String = item.label.chars().take(1).collect();
             let tw = fb.measure_text(&initial, 20.0);
             fb.draw_text(&initial, cx - tw * 0.5, cy + 7.0, 20.0, 0xFFFF_FFFF);
         },
     );
-    draw_search_and_dock(&mut guest, &home, guest_dark, "");
+    draw_search_and_dock(&mut guest, &home, guest_dark, "", &skin);
     for (slot, label) in ["Camera", "Files", "Settings", "About"].iter().enumerate() {
         let (cx, cy) = home.dock_slot_center(slot as u32).unwrap();
-        guest.fill_circle(cx, cy, 20.0, palette[7 + slot]);
+        draw_icon_shape(&mut guest, cx, cy, 20.0, palette[7 + slot], &skin);
         let initial: String = label.chars().take(1).collect();
         let tw = guest.measure_text(&initial, 15.0);
         guest.draw_text(&initial, cx - tw * 0.5, cy + 5.5, 15.0, 0xFFFF_FFFF);

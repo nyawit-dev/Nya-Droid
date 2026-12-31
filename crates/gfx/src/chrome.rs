@@ -22,6 +22,7 @@
 //! `draw_cutout = false` (see [`draw_status_bar`]). Never both.
 
 use super::home::HomeRect;
+use super::skin::{with_alpha, AndroidSkin};
 use super::Framebuffer;
 
 /// Rectangle alias shared with the home layout.
@@ -590,6 +591,9 @@ pub fn status_bar_foreground(dark_backdrop: bool) -> u32 {
 /// Inputs for [`draw_status_bar`].
 #[derive(Debug, Clone, Copy)]
 pub struct StatusBarState<'a> {
+    /// Guest API level; selects the era skin (clock size, battery and
+    /// signal style) via [`AndroidSkin::for_api`]. Clamped to 30-35.
+    pub api_level: u32,
     /// Clock text, e.g. "09:41".
     pub time: &'a str,
     /// Network label ("5G", "LTE") or `None` for signal bars.
@@ -605,15 +609,20 @@ pub struct StatusBarState<'a> {
 }
 
 /// Draw a tidy status bar across the top of the guest screen: clock
-/// left, network + battery right, everything on one center line with
-/// rounded signal bars and a clean battery outline. No background fill —
-/// it overlays the wallpaper/app like a real device.
+/// left, network + battery right, everything on one center line. The
+/// era skin for `state.api_level` decides the clock size, battery
+/// style (Android 11 classic outline, 12+ filled pill, 14+ percent
+/// inside the pill when it fits), and signal-bar geometry. No
+/// background fill — it overlays the wallpaper/app like a real device.
 pub fn draw_status_bar(fb: &mut Framebuffer, width: f32, state: &StatusBarState<'_>) {
+    let skin = AndroidSkin::for_api(state.api_level);
     let fg = status_bar_foreground(state.dark_backdrop);
     let cy = STATUS_BAR_H * 0.5;
-    let baseline = cy + 4.5;
+    let baseline = cy + skin.status_clock_size * 0.35;
 
-    fb.draw_text(state.time, 18.0, baseline, 13.0, fg);
+    // Material You eras inset the clock a little further.
+    let clock_x = if skin.api <= 30 { 16.0 } else { 20.0 };
+    fb.draw_text(state.time, clock_x, baseline, skin.status_clock_size, fg);
 
     if state.draw_cutout {
         let r = punch_hole_radius(width);
@@ -628,14 +637,16 @@ pub fn draw_status_bar(fb: &mut Framebuffer, width: f32, state: &StatusBarState<
     }
 
     // Right cluster, laid out from the right edge: battery, then network.
-    let bat_w = 24.0;
-    let bat_h = 11.0;
+    // Percent-inside eras get a wider pill so the digits can fit.
+    let bat_w = if skin.battery_percent_inside {
+        30.0
+    } else {
+        24.0
+    };
+    let bat_h = if skin.api <= 30 { 11.0 } else { 12.0 };
     let bat_x = width - 16.0 - bat_w;
     let bat_y = cy - bat_h * 0.5;
-    fb.stroke_round_rect(bat_x, bat_y, bat_w, bat_h, 3.0, 1.0, fg);
-    fb.fill_round_rect(bat_x + bat_w + 1.0, cy - 2.5, 2.0, 5.0, 1.0, fg);
     let pct = state.battery_pct.min(100) as f32 / 100.0;
-    let fill_w = ((bat_w - 4.0) * pct).max(if pct > 0.0 { 2.0 } else { 0.0 });
     let fill_color = if state.charging {
         0xFF22_C55E
     } else if state.battery_pct <= 20 {
@@ -643,36 +654,108 @@ pub fn draw_status_bar(fb: &mut Framebuffer, width: f32, state: &StatusBarState<
     } else {
         fg
     };
-    if fill_w > 0.0 {
+
+    let percent_text = format!("{}", state.battery_pct.min(100));
+    let percent_size = 9.0;
+    let percent_w = fb.measure_text(&percent_text, percent_size);
+    let percent_inside = skin.battery_percent_inside && percent_w <= bat_w - 6.0;
+
+    if skin.api <= 30 {
+        // Android 11: classic outlined battery with an inset fill.
+        fb.stroke_round_rect(bat_x, bat_y, bat_w, bat_h, 3.0, 1.0, fg);
+        fb.fill_round_rect(bat_x + bat_w + 1.0, cy - 2.5, 2.0, 5.0, 1.0, fg);
+        let fill_w = ((bat_w - 4.0) * pct).max(if pct > 0.0 { 2.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            fb.fill_round_rect(
+                bat_x + 2.0,
+                bat_y + 2.0,
+                fill_w,
+                bat_h - 4.0,
+                1.5,
+                fill_color,
+            );
+        }
+    } else {
+        // Android 12+: filled pill — translucent track, solid level.
+        let radius = bat_h * 0.5;
+        fb.fill_round_rect_alpha(bat_x, bat_y, bat_w, bat_h, radius, with_alpha(fg, 0x40));
         fb.fill_round_rect(
-            bat_x + 2.0,
-            bat_y + 2.0,
-            fill_w,
-            bat_h - 4.0,
-            1.5,
-            fill_color,
+            bat_x + bat_w + 1.0,
+            cy - 2.5,
+            2.0,
+            5.0,
+            1.0,
+            with_alpha(fg, 0x99),
         );
+        let fill_w = (bat_w * pct).max(if pct > 0.0 { bat_h * 0.6 } else { 0.0 });
+        if fill_w > 0.0 {
+            fb.fill_round_rect(bat_x, bat_y, fill_w.min(bat_w), bat_h, radius, fill_color);
+        }
     }
-    if state.charging {
+
+    if percent_inside {
+        // Digits sit on the fill when it covers the center, so pick
+        // the contrasting side; on the track they use the foreground.
+        let on_fill = pct >= 0.5 || state.charging;
+        let text_color = if on_fill {
+            status_bar_foreground(!state.dark_backdrop)
+        } else {
+            fg
+        };
+        fb.draw_text(
+            &percent_text,
+            bat_x + (bat_w - percent_w) * 0.5,
+            cy + percent_size * 0.35,
+            percent_size,
+            text_color,
+        );
+    } else if state.charging {
         // Small bolt over the battery center.
         let (bx, by) = (bat_x + bat_w * 0.5, cy);
-        fb.draw_line(bx + 1.5, by - 4.0, bx - 2.0, by + 0.5, 1.6, 0xFFFF_FFFF);
-        fb.draw_line(bx - 2.0, by + 0.5, bx + 0.5, by + 0.5, 1.6, 0xFFFF_FFFF);
-        fb.draw_line(bx + 0.5, by + 0.5, bx - 1.5, by + 4.0, 1.6, 0xFFFF_FFFF);
+        let bolt = if skin.api <= 30 {
+            0xFFFF_FFFF
+        } else {
+            status_bar_foreground(!state.dark_backdrop)
+        };
+        fb.draw_line(bx + 1.5, by - 4.0, bx - 2.0, by + 0.5, 1.6, bolt);
+        fb.draw_line(bx - 2.0, by + 0.5, bx + 0.5, by + 0.5, 1.6, bolt);
+        fb.draw_line(bx + 0.5, by + 0.5, bx - 1.5, by + 4.0, 1.6, bolt);
     }
 
     match state.network_label {
         Some(label) => {
-            let lw = fb.measure_text(label, 11.0);
-            fb.draw_text(label, bat_x - 8.0 - lw, baseline, 11.0, fg);
+            let label_size = if skin.api <= 30 {
+                11.0
+            } else if skin.api >= 35 {
+                12.0
+            } else {
+                11.5
+            };
+            let lw = fb.measure_text(label, label_size);
+            fb.draw_text(
+                label,
+                bat_x - 8.0 - lw,
+                cy + label_size * 0.35,
+                label_size,
+                fg,
+            );
         }
         None => {
-            // Four rounded signal bars, bottoms aligned.
+            // Signal bars per era: sharp stepped bars on Android 11,
+            // rounded bars on 12-13, wider pill bars from 14.
+            let (bar_w, gap, radius, step) = if skin.api <= 30 {
+                (3.0, 2.0, 0.5, 2.4)
+            } else if skin.api >= 34 {
+                (3.6, 1.8, 1.8, 2.0)
+            } else {
+                (3.2, 1.8, 1.2, 2.2)
+            };
             let base_y = cy + 5.0;
+            let total_w = bar_w * 4.0 + gap * 3.0;
             for i in 0..4 {
-                let bh = 4.0 + i as f32 * 2.2;
-                let bx = bat_x - 30.0 + i as f32 * 5.0;
-                fb.fill_round_rect(bx, base_y - bh, 3.2, bh, 1.2, fg);
+                let bh = 4.0 + i as f32 * step;
+                let bx = bat_x - 8.0 - total_w + i as f32 * (bar_w + gap);
+                fb.fill_round_rect(bx, base_y - bh, bar_w, bh, radius, fg);
             }
         }
     }
@@ -887,6 +970,7 @@ mod tests {
             &mut fb,
             412.0,
             &StatusBarState {
+                api_level: 33,
                 time: "09:41",
                 network_label: None,
                 battery_pct: 80,
@@ -905,6 +989,7 @@ mod tests {
             &mut fb,
             412.0,
             &StatusBarState {
+                api_level: 30,
                 time: "09:41",
                 network_label: Some("5G"),
                 battery_pct: 15,
@@ -914,5 +999,31 @@ mod tests {
             },
         );
         assert_eq!(fb.get_pixel(206, 14), 0xFF16_202E);
+    }
+
+    #[test]
+    fn status_bar_look_changes_with_api_level() {
+        let render = |api_level: u32| {
+            let mut fb = Framebuffer::new(412, 60, 0xFF10_1826);
+            draw_status_bar(
+                &mut fb,
+                412.0,
+                &StatusBarState {
+                    api_level,
+                    time: "09:41",
+                    network_label: None,
+                    battery_pct: 82,
+                    charging: false,
+                    dark_backdrop: true,
+                    draw_cutout: false,
+                },
+            );
+            fb.pixels
+        };
+        let diff = |a: &[u32], b: &[u32]| a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
+        // Classic outline (11) vs pill (12) vs percent-inside (15).
+        assert!(diff(&render(30), &render(31)) > 50);
+        assert!(diff(&render(31), &render(35)) > 50);
+        assert!(diff(&render(30), &render(35)) > 50);
     }
 }

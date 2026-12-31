@@ -200,6 +200,9 @@ pub struct DeviceSession<W: Write> {
     host_draws_cutout: bool,
     device_name: String,
     api_level: u32,
+    /// False until the host first configures the device; the initial
+    /// configuration is silent, later SDK switches toast the era.
+    device_info_configured: bool,
     toast: Option<(String, Instant)>,
     recents: Vec<String>,
     installed: Vec<InstalledApp>,
@@ -273,6 +276,7 @@ impl<W: Write> DeviceSession<W> {
             host_draws_cutout: false,
             device_name: "Pixel 7".to_owned(),
             api_level: 33,
+            device_info_configured: false,
             toast: None,
             recents: Vec::new(),
             installed,
@@ -345,9 +349,22 @@ impl<W: Write> DeviceSession<W> {
         self.api_level
     }
 
+    /// Era skin for the current SDK level. Every surface (launcher,
+    /// shade, lock screen, nav) derives its look from this, so
+    /// switching SDK re-skins the whole guest automatically.
+    pub fn skin(&self) -> gfx::skin::AndroidSkin {
+        gfx::skin::AndroidSkin::for_api(self.api_level)
+    }
+
     pub fn set_device_info(&mut self, name: impl Into<String>, api_level: u32) {
+        let sdk_changed = self.device_info_configured && api_level != self.api_level;
         self.device_name = name.into();
         self.api_level = api_level;
+        self.device_info_configured = true;
+        if sdk_changed {
+            let skin = self.skin();
+            self.show_toast(format!("Android {} · {}", skin.release, skin.era));
+        }
     }
 
     /// Tell the guest whether the host chrome draws the punch-hole
@@ -1821,8 +1838,9 @@ impl<W: Write> DeviceSession<W> {
                 let p = self.anim.drawer_progress();
                 let (w, h) = (self.width as f32, self.height as f32);
                 let dark = self.dark_mode;
+                let skin = self.skin();
                 if let Some(fb) = self.vm.framebuffer_mut() {
-                    draw_app_drawer(fb, w, h, dark, &self.apps, &self.installed, p);
+                    draw_app_drawer(fb, w, h, dark, &self.apps, &self.installed, p, &skin);
                 }
             }
             if self.quick_settings || self.shade.stage != ShadeStage::Closed {
@@ -1832,6 +1850,7 @@ impl<W: Write> DeviceSession<W> {
                 let t = self.anim.shade_progress();
                 let (w, h) = (self.width as f32, self.height as f32);
                 let dark = self.dark_mode;
+                let skin = self.skin();
                 if let Some(fb) = self.vm.framebuffer_mut() {
                     draw_shade_overlay(
                         fb,
@@ -1845,13 +1864,15 @@ impl<W: Write> DeviceSession<W> {
                         &self.shade,
                         &clock,
                         t,
+                        &skin,
                     );
                 }
             } else if self.shade.has_active_heads_up() {
                 let w = self.width as f32;
                 let dark = self.dark_mode;
+                let skin = self.skin();
                 if let Some(fb) = self.vm.framebuffer_mut() {
-                    draw_heads_up(fb, w, dark, &self.shade);
+                    draw_heads_up(fb, w, dark, &self.shade, &skin);
                 }
             }
             if self.apps.context_menu.is_some() {
@@ -1922,6 +1943,9 @@ impl<W: Write> DeviceSession<W> {
         let dark = self.dark_mode;
         let (w, h) = (self.width as f32, self.height as f32);
         let aod = self.sensors.aod_enabled;
+        let skin = self.skin();
+        let api_level = self.api_level;
+        let wallpaper_id = self.sensors.wallpaper_id;
         let draw_cutout = self.guest_draws_cutout();
         let fg = if dark || aod { 0xFFFFFFFF } else { 0xFF0F172A };
         let fg_muted = if dark || aod { 0xCCFFFFFF } else { 0xAA0F172A };
@@ -1933,9 +1957,18 @@ impl<W: Write> DeviceSession<W> {
         if aod {
             fb.clear(0xFF05060A);
         } else {
-            fb.fill_aurora_wallpaper_preset(dark, self.sensors.wallpaper_id);
+            fb.fill_skin_wallpaper(dark, &skin, wallpaper_id);
         }
-        draw_status_bar_ex(fb, w, true, dark || aod, draw_cutout, &self.sensors, clock);
+        draw_status_bar_ex(
+            fb,
+            w,
+            true,
+            dark || aod,
+            draw_cutout,
+            &self.sensors,
+            clock,
+            api_level,
+        );
 
         let time_str = self
             .sensors
@@ -1962,7 +1995,7 @@ impl<W: Write> DeviceSession<W> {
                 h * 0.48,
                 w - 48.0,
                 50.0,
-                18.0,
+                skin.notif_radius,
                 if dark { 0x44181C26 } else { 0x66FFFFFF },
             );
             fb.draw_text(&n.title, 42.0, h * 0.48 + 21.0, 12.0, fg);
@@ -1980,13 +2013,7 @@ impl<W: Write> DeviceSession<W> {
                     0xFFEF4444
                 }
             }
-            _ => {
-                if dark || aod {
-                    0x88FFFFFF
-                } else {
-                    0x660F172A
-                }
-            }
+            _ => (skin.accent & 0x00FF_FFFF) | 0xAA00_0000,
         };
         fb.fill_circle(
             fpx,
@@ -2002,7 +2029,14 @@ impl<W: Write> DeviceSession<W> {
         let hint = "Swipe up or tap fingerprint to unlock";
         let hw = fb.measure_text(hint, 11.5);
         fb.draw_text(hint, (w - hw) * 0.5, h - 38.0, 11.5, fg_muted);
-        fb.fill_round_rect_alpha(w * 0.5 - 48.0, h - 10.0, 96.0, 4.0, 2.0, fg_muted);
+        fb.fill_round_rect_alpha(
+            w * 0.5 - skin.nav_pill_width * 0.5,
+            h - 10.0,
+            skin.nav_pill_width,
+            4.0,
+            2.0,
+            fg_muted,
+        );
     }
 
     fn draw_volume_hud(&mut self) {
@@ -2667,12 +2701,23 @@ impl<W: Write> DeviceSession<W> {
     fn draw_system_bars(&mut self, clock: &LocalClock) {
         let (w, h) = (self.width as f32, self.height as f32);
         let dark = self.dark_mode;
+        let skin = self.skin();
+        let api_level = self.api_level;
         let draw_cutout = self.guest_draws_cutout();
         let Some(fb) = self.vm.framebuffer_mut() else {
             return;
         };
-        draw_status_bar_ex(fb, w, false, dark, draw_cutout, &self.sensors, clock);
-        draw_nav_bar(fb, w, h, dark, self.sensors.nav_mode);
+        draw_status_bar_ex(
+            fb,
+            w,
+            false,
+            dark,
+            draw_cutout,
+            &self.sensors,
+            clock,
+            api_level,
+        );
+        draw_nav_bar(fb, w, h, dark, self.sensors.nav_mode, &skin);
     }
 
     /// Merged home entries (built-ins first, installed APKs after).
@@ -2711,6 +2756,9 @@ impl<W: Write> DeviceSession<W> {
             self.apps.search_query.clone()
         };
         let search_active = self.apps.search_active;
+        let skin = self.skin();
+        let api_level = self.api_level;
+        let wallpaper_id = self.sensors.wallpaper_id;
 
         self.vm.begin_frame_hidpi(
             w,
@@ -2721,22 +2769,47 @@ impl<W: Write> DeviceSession<W> {
         let Some(fb) = self.vm.framebuffer_mut() else {
             return;
         };
-        fb.fill_aurora_wallpaper_preset(dark, self.sensors.wallpaper_id);
-        draw_status_bar_ex(fb, wf, true, dark, draw_cutout, &self.sensors, clock);
+        fb.fill_skin_wallpaper(dark, &skin, wallpaper_id);
+        draw_status_bar_ex(
+            fb,
+            wf,
+            true,
+            dark,
+            draw_cutout,
+            &self.sensors,
+            clock,
+            api_level,
+        );
 
         if show_recents {
             draw_recents_carousel(fb, wf, hf, dark, &self.apps);
-            draw_nav_bar(fb, wf, hf, dark, self.sensors.nav_mode);
+            draw_nav_bar(fb, wf, hf, dark, self.sensors.nav_mode, &skin);
             return;
         }
 
         // At-a-glance widget in the band the home layout reserves
-        // between the status bar and the grid: real date, weather, GPS.
+        // between the status bar and the grid. Android 12+ eras lead
+        // with a big clock over a small date line; Android 11 keeps
+        // the small date over weather/GPS.
         let date_str = clock.short_date();
-        fb.draw_text(&date_str, 20.0, 58.0, 20.0, fg);
-        fb.fill_circle(26.0, 76.0, 5.5, 0xFFFBBF24);
-        let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
-        fb.draw_text(&wx, 38.0, 80.0, 13.0, fg_muted);
+        if skin.glance_big_clock {
+            let time_str = self
+                .sensors
+                .override_time
+                .clone()
+                .unwrap_or_else(|| clock.hh_mm());
+            fb.draw_text(&time_str, 20.0, 70.0, 42.0, fg);
+            let sub = format!(
+                "{} · {}°C · {}",
+                date_str, self.sensors.weather_c, self.sensors.gps_label
+            );
+            fb.draw_text(&sub, 21.0, 88.0, 11.5, fg_muted);
+        } else {
+            fb.draw_text(&date_str, 20.0, 58.0, 20.0, fg);
+            fb.fill_circle(26.0, 76.0, 5.5, 0xFFFBBF24);
+            let wx = format!("{}°C · {}", self.sensors.weather_c, self.sensors.gps_label);
+            fb.draw_text(&wx, 38.0, 80.0, 13.0, fg_muted);
+        }
         if wf >= 380.0 {
             let api_tag = format!("{} · API {}", self.device_name, self.api_level);
             let atw = fb.measure_text(&api_tag, 10.5);
@@ -2765,14 +2838,16 @@ impl<W: Write> DeviceSession<W> {
             |fb, item, cx, cy, r| match item.kind {
                 gfx::home::HomeItemKind::Builtin => {
                     let builtin = &home::BUILTIN_HOME_APPS[item.source_index];
-                    fb.fill_circle(cx, cy, r, builtin.color);
-                    fb.stroke_circle(cx, cy, r, 0.9, 0x44FFFFFF);
-                    let glyph = if builtin.kind == 8 {
-                        0xFF0F172A
-                    } else {
-                        0xFFFFFFFF
-                    };
-                    draw_app_glyph(fb, cx, cy, builtin.kind, builtin.label, glyph);
+                    draw_builtin_icon(
+                        fb,
+                        cx,
+                        cy,
+                        r,
+                        builtin.color,
+                        builtin.kind,
+                        builtin.label,
+                        &skin,
+                    );
                 }
                 gfx::home::HomeItemKind::Installed => {
                     let app = &self.installed[item.source_index];
@@ -2789,8 +2864,8 @@ impl<W: Write> DeviceSession<W> {
                             );
                         }
                         None => {
-                            fb.fill_circle(cx, cy, r, 0xFF6366F1);
-                            fb.stroke_circle(cx, cy, r, 0.9, 0x44FFFFFF);
+                            gfx::skin::draw_icon_shape(fb, cx, cy + 1.5, r, 0x3300_0000, &skin);
+                            gfx::skin::draw_icon_shape(fb, cx, cy, r, skin.accent, &skin);
                             draw_app_glyph(fb, cx, cy, 99, &item.label, 0xFFFFFFFF);
                         }
                     }
@@ -2801,22 +2876,28 @@ impl<W: Write> DeviceSession<W> {
         if wf >= 600.0 {
             // Tablet/landscape keeps the floating taskbar; the grid
             // above still pages through every entry.
-            draw_tablet_taskbar(fb, wf, hf, dark);
+            draw_tablet_taskbar(fb, wf, hf, dark, &skin);
         } else {
-            gfx::home::draw_search_and_dock(fb, &layout, dark, &search_query);
+            gfx::home::draw_search_and_dock(fb, &layout, dark, &search_query, &skin);
             if search_active {
                 let s = layout.search;
-                fb.stroke_round_rect(s.x, s.y, s.w, s.h, s.h * 0.5, 1.4, 0xFF6366F1);
+                fb.stroke_round_rect(s.x, s.y, s.w, s.h, s.h * 0.5, 1.4, skin.accent);
             }
             for (slot, &index) in home::DOCK_HOME_INDICES.iter().enumerate() {
                 let builtin = &home::BUILTIN_HOME_APPS[index];
                 let Some((sx, iy)) = layout.dock_slot_center(slot as u32) else {
                     continue;
                 };
-                fb.fill_circle(sx, iy + 2.0, 20.0, 0x33000000);
-                fb.fill_circle(sx, iy, 20.0, builtin.color);
-                fb.stroke_circle(sx, iy, 20.0, 0.9, 0x44FFFFFF);
-                draw_app_glyph(fb, sx, iy, builtin.kind, builtin.label, 0xFFFFFFFF);
+                draw_builtin_icon(
+                    fb,
+                    sx,
+                    iy,
+                    20.0,
+                    builtin.color,
+                    builtin.kind,
+                    builtin.label,
+                    &skin,
+                );
                 let lw = fb.measure_text(builtin.label, 9.5);
                 fb.draw_text(builtin.label, sx - lw * 0.5, layout.dock.y + 58.0, 9.5, fg);
             }
@@ -2841,11 +2922,11 @@ impl<W: Write> DeviceSession<W> {
             }
         }
 
-        // Gesture indicator pill.
+        // Gesture indicator pill, width from the era skin.
         fb.fill_round_rect_alpha(
-            wf * 0.5 - 50.0,
+            wf * 0.5 - skin.nav_pill_width * 0.5,
             hf - 8.5,
-            100.0,
+            skin.nav_pill_width,
             4.0,
             2.0,
             if dark { 0xCCFFFFFF } else { 0x880F172A },

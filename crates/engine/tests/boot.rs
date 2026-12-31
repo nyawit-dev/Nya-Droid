@@ -51,7 +51,8 @@ fn boot_headless_sample_apk() {
     assert_eq!((fb.width, fb.height), (360, 640));
     // System bars drawn by the engine (status bar top, nav bar bottom).
     assert_eq!(fb.get_pixel(5, 5), 0xFF14161D);
-    assert_eq!(fb.get_pixel(5, 635), 0xFF202020);
+    // Android 13 skin: themed three-button nav bar, not flat black.
+    assert_eq!(fb.get_pixel(5, 635), 0xFF1A1D24);
     assert!(fb.count_pixels_not(0xFF000000) > 0);
 
     assert!(screenshot.exists(), "screenshot written");

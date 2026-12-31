@@ -91,11 +91,14 @@ pub struct ApiBehavior {
 impl ApiBehavior {
     pub fn for_level(api: u32) -> Self {
         let release = match api {
+            29 => "10",
+            30 => "11",
+            31 => "12",
+            32 => "12L",
             33 => "13",
             34 => "14",
             35 => "15",
-            32 => "12L",
-            31 => "12",
+            36 => "16",
             _ => "unknown",
         };
         Self {
@@ -456,6 +459,27 @@ impl CrashReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_label_covers_api_29_through_36() {
+        let expected = [
+            (29, "10"),
+            (30, "11"),
+            (31, "12"),
+            (32, "12L"),
+            (33, "13"),
+            (34, "14"),
+            (35, "15"),
+            (36, "16"),
+        ];
+        for (api, release) in expected {
+            let behavior = ApiBehavior::for_level(api);
+            assert_eq!(behavior.sdk_int, api);
+            assert_eq!(behavior.release, release, "API {api}");
+        }
+        assert_eq!(ApiBehavior::for_level(28).release, "unknown");
+        assert_eq!(ApiBehavior::for_level(37).release, "unknown");
+    }
 
     #[test]
     fn pack_unpack_and_corrupt_detection() {

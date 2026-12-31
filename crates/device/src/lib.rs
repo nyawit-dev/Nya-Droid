@@ -157,6 +157,102 @@ impl ChromeGeometry {
     }
 }
 
+/// Where the front camera sits on a preset device. Generic geometry
+/// only — no vendor artwork; the presenter draws a plain lens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraCutout {
+    /// Punch-hole centered in the status bar.
+    Center,
+    /// Punch-hole offset toward the left edge.
+    Left,
+    /// No punch-hole (e.g. tablets with a bezel camera).
+    None,
+}
+
+/// A named hardware preset the presenter can switch to. Geometry is
+/// in logical pixels; `bezel_scale` / `corner_scale` multiply the
+/// presenter's baseline chrome so each device keeps its own
+/// silhouette (thick small bezel, slim large-radius flagship, ...).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DevicePreset {
+    pub name: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub ram_mb: u32,
+    pub bezel_scale: f32,
+    pub corner_scale: f32,
+    pub camera: CameraCutout,
+}
+
+impl DevicePreset {
+    /// Look a preset up by display name (trimmed, case-insensitive).
+    pub fn by_name(name: &str) -> Option<&'static DevicePreset> {
+        let wanted = name.trim();
+        DEVICE_PRESETS
+            .iter()
+            .find(|preset| preset.name.eq_ignore_ascii_case(wanted))
+    }
+
+    /// Display density bucket relative to mdpi (160 dpi = 1.0).
+    pub fn density(&self) -> f32 {
+        self.dpi as f32 / 160.0
+    }
+
+    pub fn is_tablet(&self) -> bool {
+        self.width >= 600
+    }
+}
+
+/// Built-in device presets, smallest first. Each entry has its own
+/// resolution, density, bezel/corner proportions, and camera spot so
+/// switching devices visibly changes the presented hardware.
+pub const DEVICE_PRESETS: &[DevicePreset] = &[
+    DevicePreset {
+        name: "Compact Phone",
+        width: 360,
+        height: 800,
+        dpi: 320,
+        ram_mb: 4096,
+        // Small budget phone: noticeably thicker bezel, squarer
+        // corners, camera pushed to the left.
+        bezel_scale: 1.35,
+        corner_scale: 0.75,
+        camera: CameraCutout::Left,
+    },
+    DevicePreset {
+        name: "Pixel 7",
+        width: 412,
+        height: 915,
+        dpi: 420,
+        ram_mb: 8192,
+        bezel_scale: 1.0,
+        corner_scale: 1.0,
+        camera: CameraCutout::Center,
+    },
+    DevicePreset {
+        name: "Pixel 9 Pro",
+        width: 428,
+        height: 952,
+        dpi: 480,
+        ram_mb: 16384,
+        // Flagship: slim bezel, large corner radius.
+        bezel_scale: 0.8,
+        corner_scale: 1.25,
+        camera: CameraCutout::Center,
+    },
+    DevicePreset {
+        name: "Pixel Tablet",
+        width: 800,
+        height: 1280,
+        dpi: 240,
+        ram_mb: 8192,
+        bezel_scale: 1.15,
+        corner_scale: 0.9,
+        camera: CameraCutout::None,
+    },
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInstance {
     pub name: String,
@@ -488,5 +584,51 @@ mod tests {
         assert!(huge.bezel_thickness <= 14.0);
         assert!(huge.punch_hole.unwrap().radius <= 7.0);
         assert_eq!(huge.home_columns, phablet.home_columns);
+    }
+
+    #[test]
+    fn device_presets_have_distinct_geometry_and_density() {
+        assert!(DEVICE_PRESETS.len() >= 4);
+
+        // Every preset is its own resolution and density bucket.
+        for (i, a) in DEVICE_PRESETS.iter().enumerate() {
+            assert!(a.width > 0 && a.height > a.width, "{}", a.name);
+            assert!(a.dpi > 0 && a.ram_mb > 0, "{}", a.name);
+            assert!(a.bezel_scale > 0.0 && a.corner_scale > 0.0, "{}", a.name);
+            for b in &DEVICE_PRESETS[i + 1..] {
+                assert_ne!((a.width, a.height), (b.width, b.height));
+                assert_ne!(a.dpi, b.dpi, "{} vs {}", a.name, b.name);
+                assert_ne!(a.name, b.name);
+            }
+        }
+
+        let compact = DevicePreset::by_name("Compact Phone").expect("compact preset");
+        assert_eq!(
+            (compact.width, compact.height, compact.dpi),
+            (360, 800, 320)
+        );
+        assert_eq!(compact.camera, CameraCutout::Left);
+        assert!(compact.bezel_scale > 1.0, "compact bezel is thicker");
+
+        let pixel7 = DevicePreset::by_name("pixel 7").expect("case-insensitive lookup");
+        assert_eq!((pixel7.width, pixel7.height, pixel7.dpi), (412, 915, 420));
+        assert_eq!(pixel7.camera, CameraCutout::Center);
+        assert!((pixel7.density() - 2.625).abs() < f32::EPSILON);
+
+        let pixel9 = DevicePreset::by_name(" Pixel 9 Pro ").expect("trimmed lookup");
+        assert_eq!((pixel9.width, pixel9.height, pixel9.dpi), (428, 952, 480));
+        assert_eq!(pixel9.camera, CameraCutout::Center);
+        // Slimmer bezel and rounder corners than the Pixel 7.
+        assert!(pixel9.bezel_scale < pixel7.bezel_scale);
+        assert!(pixel9.corner_scale > pixel7.corner_scale);
+        assert!(pixel9.density() > pixel7.density());
+
+        let tablet = DevicePreset::by_name("Pixel Tablet").expect("tablet preset");
+        assert_eq!((tablet.width, tablet.height, tablet.dpi), (800, 1280, 240));
+        assert_eq!(tablet.camera, CameraCutout::None);
+        assert!(tablet.is_tablet());
+        assert!(!compact.is_tablet());
+
+        assert!(DevicePreset::by_name("No Such Device").is_none());
     }
 }

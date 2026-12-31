@@ -8,7 +8,34 @@ use crate::sensors::{NavMode, NetworkMode, SensorState};
 use crate::shade::{ShadeStage, ShadeState};
 use crate::timeutil::LocalClock;
 use crate::{InstalledApp, SystemScreen};
+use gfx::skin::{draw_icon_shape, AndroidSkin, QsStyle};
 use gfx::Framebuffer;
+
+/// Draw one built-in app icon in the era's icon shape. Themed-icon
+/// eras (Android 13+) render every built-in as a monochrome tonal
+/// tile (`accent_soft` fill, `accent` glyph); older eras keep the
+/// app's full brand color with a white glyph.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_builtin_icon(
+    fb: &mut Framebuffer,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: u32,
+    kind: u8,
+    label: &str,
+    skin: &AndroidSkin,
+) {
+    draw_icon_shape(fb, cx, cy + 1.5, r, 0x3300_0000, skin);
+    if skin.themed_icons {
+        draw_icon_shape(fb, cx, cy, r, skin.accent_soft, skin);
+        draw_app_glyph(fb, cx, cy, kind, label, skin.accent);
+    } else {
+        draw_icon_shape(fb, cx, cy, r, color, skin);
+        let glyph = if kind == 8 { 0xFF0F_172A } else { 0xFFFF_FFFF };
+        draw_app_glyph(fb, cx, cy, kind, label, glyph);
+    }
+}
 
 pub const STATUS_BAR_H: f32 = gfx::chrome::STATUS_BAR_H;
 pub const NAV_BAR_H: f32 = 32.0;
@@ -52,6 +79,7 @@ pub fn draw_status_bar_ex(
     draw_cutout: bool,
     sensors: &SensorState,
     clock: &LocalClock,
+    api_level: u32,
 ) {
     if !overlay_on_wallpaper {
         fb.fill_rect(0.0, 0.0, w, STATUS_BAR_H, 0xFF14161D);
@@ -78,6 +106,7 @@ pub fn draw_status_bar_ex(
             charging: sensors.battery_charging,
             dark_backdrop: dark || !overlay_on_wallpaper,
             draw_cutout,
+            api_level,
         },
     );
 
@@ -94,28 +123,52 @@ pub fn draw_status_bar_ex(
     }
 }
 
-pub fn draw_nav_bar(fb: &mut Framebuffer, w: f32, h: f32, dark: bool, nav_mode: NavMode) {
+pub fn draw_nav_bar(
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    dark: bool,
+    nav_mode: NavMode,
+    skin: &AndroidSkin,
+) {
     match nav_mode {
         NavMode::Gesture => {
-            let pill_col = if dark { 0xCCFFFFFF } else { 0x880F172A };
-            fb.fill_round_rect_alpha(w * 0.5 - 52.0, h - 10.0, 104.0, 4.0, 2.0, pill_col);
+            // Pill width comes from the skin; its weight grows with
+            // the era (light Android 11 bar, bolder later bars).
+            let pill_w = skin.nav_pill_width;
+            let pill_h = match &skin.qs_style {
+                QsStyle::CompactTiles => 4.0,
+                QsStyle::LargePills => 4.5,
+                QsStyle::TonalPills => 5.0,
+            };
+            let pill_col = if dark { 0xCCFF_FFFF } else { 0x880F_172A };
+            fb.fill_round_rect_alpha(
+                w * 0.5 - pill_w * 0.5,
+                h - 6.0 - pill_h,
+                pill_w,
+                pill_h,
+                pill_h * 0.5,
+                pill_col,
+            );
         }
         NavMode::ThreeButton => {
             let nav_y = h - NAV_BAR_H;
             let nav_cy = nav_y + NAV_BAR_H * 0.5;
-            fb.fill_rect(0.0, nav_y, w, h, 0xFF202020);
+            // Android 11 keeps the classic solid-black bar; from
+            // Android 12 the bar follows the theme instead.
+            let (bar_bg, icon) = if skin.api <= 30 {
+                (0xFF00_0000, 0xFFFF_FFFF)
+            } else if dark {
+                (0xFF1A_1D24, 0xFFE2_E8F0)
+            } else {
+                (0xFFF1_F5F9, 0xFF0F_172A)
+            };
+            fb.fill_rect(0.0, nav_y, w, h, bar_bg);
             let bx = w / 6.0;
-            fb.draw_line(bx + 5.0, nav_cy - 6.0, bx - 5.0, nav_cy, 2.0, 0xFFE2E8F0);
-            fb.draw_line(bx - 5.0, nav_cy, bx + 5.0, nav_cy + 6.0, 2.0, 0xFFE2E8F0);
-            fb.draw_line(
-                bx + 5.0,
-                nav_cy - 6.0,
-                bx + 5.0,
-                nav_cy + 6.0,
-                2.0,
-                0xFFE2E8F0,
-            );
-            fb.stroke_circle(w * 0.5, nav_cy, 6.8, 2.0, 0xFFE2E8F0);
+            fb.draw_line(bx + 5.0, nav_cy - 6.0, bx - 5.0, nav_cy, 2.0, icon);
+            fb.draw_line(bx - 5.0, nav_cy, bx + 5.0, nav_cy + 6.0, 2.0, icon);
+            fb.draw_line(bx + 5.0, nav_cy - 6.0, bx + 5.0, nav_cy + 6.0, 2.0, icon);
+            fb.stroke_circle(w * 0.5, nav_cy, 6.8, 2.0, icon);
             fb.stroke_round_rect(
                 w * 5.0 / 6.0 - 6.0,
                 nav_cy - 6.0,
@@ -123,13 +176,13 @@ pub fn draw_nav_bar(fb: &mut Framebuffer, w: f32, h: f32, dark: bool, nav_mode: 
                 12.0,
                 2.5,
                 2.0,
-                0xFFE2E8F0,
+                icon,
             );
         }
     }
 }
 
-pub fn draw_tablet_taskbar(fb: &mut Framebuffer, w: f32, h: f32, dark: bool) {
+pub fn draw_tablet_taskbar(fb: &mut Framebuffer, w: f32, h: f32, dark: bool, skin: &AndroidSkin) {
     if w < 600.0 {
         return;
     }
@@ -153,27 +206,20 @@ pub fn draw_tablet_taskbar(fb: &mut Framebuffer, w: f32, h: f32, dark: bool) {
         1.0,
         if dark { 0x33FFFFFF } else { 0x1F000000 },
     );
-    let items: [(u32, u8); 6] = [
-        (0xFF1E293B, 0), // Camera
-        (0xFFF59E0B, 1), // Files
-        (0xFF0EA5E9, 2), // Gallery
-        (0xFFFACC15, 3), // Notes
-        (0xFF10B981, 4), // Browser
-        (0xFF475569, 5), // Settings
+    // (color, glyph kind, label) matching `draw_app_glyph` kinds.
+    let items: [(u32, u8, &str); 6] = [
+        (0xFF1E293B, 6, "Camera"),
+        (0xFFF59E0B, 5, "Files"),
+        (0xFF0EA5E9, 7, "Gallery"),
+        (0xFFFACC15, 8, "Notes"),
+        (0xFF10B981, 10, "Browser"),
+        (0xFF475569, 0, "Settings"),
     ];
     let step = bar_w / items.len() as f32;
-    for (i, (col, kind)) in items.iter().enumerate() {
+    for (i, (col, kind, label)) in items.iter().enumerate() {
         let cx = bx + (i as f32 + 0.5) * step;
         let cy = by + 26.0;
-        fb.fill_circle(cx, cy, 17.0, *col);
-        match kind {
-            0 => draw_camera_icon(fb, cx, cy, 0xFFFFFFFF),
-            1 => draw_files_icon(fb, cx, cy, 0xFFFFFFFF),
-            2 => draw_gallery_icon(fb, cx, cy, 0xFFFFFFFF),
-            3 => draw_notes_icon(fb, cx, cy, 0xFF0F172A),
-            4 => draw_browser_icon(fb, cx, cy, 0xFFFFFFFF),
-            _ => draw_gear_icon(fb, cx, cy, 0xFFFFFFFF),
-        }
+        draw_builtin_icon(fb, cx, cy, 17.0, *col, *kind, label, skin);
     }
 }
 
@@ -190,18 +236,26 @@ pub fn draw_shade_overlay(
     shade: &ShadeState,
     clock: &LocalClock,
     slide_t: f32,
+    skin: &AndroidSkin,
 ) {
     let (_, _, _, _, fg, muted) = palette(dark);
+    let accent = skin.accent;
     let panel_bg = if dark { 0xF711_1520 } else { 0xF7F3_F5FA };
     let card_bg = if dark { 0xFF1D_2332 } else { 0xFFFFFFFF };
+    let inactive_bg = if dark { 0xFF23_2938 } else { 0xFFE2_E8F0 };
     let scrim_a = (0x88 as f32 * slide_t) as u8;
     fb.fill_rect(0.0, 0.0, w, h, (scrim_a as u32) << 24);
 
+    let compact = matches!(&skin.qs_style, QsStyle::CompactTiles);
+    let tonal = matches!(&skin.qs_style, QsStyle::TonalPills);
     let full_qs = shade.stage == ShadeStage::QuickSettings;
     let landscape = w > h;
     let target_h = if full_qs {
         if landscape {
             246.0
+        } else if compact {
+            // Three rows of compact tiles need a little more room.
+            356.0f32.min(h * 0.78)
         } else {
             344.0f32.min(h * 0.72)
         }
@@ -210,13 +264,14 @@ pub fn draw_shade_overlay(
     };
     let y_off = -target_h * (1.0 - slide_t);
 
-    fb.fill_round_rect_alpha(8.0, 8.0 + y_off, w - 16.0, target_h, 28.0, panel_bg);
+    let panel_r = (skin.notif_radius * 1.4).clamp(18.0, 32.0);
+    fb.fill_round_rect_alpha(8.0, 8.0 + y_off, w - 16.0, target_h, panel_r, panel_bg);
     fb.stroke_round_rect(
         8.0,
         8.0 + y_off,
         w - 16.0,
         target_h,
-        28.0,
+        panel_r,
         1.0,
         if dark { 0x26FFFFFF } else { 0x18000000 },
     );
@@ -225,24 +280,56 @@ pub fn draw_shade_overlay(
     fb.draw_text(&header, 26.0, 36.0 + y_off, 13.0, fg);
     let act_lbl = if full_qs { "Done" } else { "Expand" };
     let aw = fb.measure_text(act_lbl, 12.0);
-    fb.draw_text(act_lbl, w - aw - 26.0, 36.0 + y_off, 12.0, 0xFF63_66F1);
+    fb.draw_text(act_lbl, w - aw - 26.0, 36.0 + y_off, 12.0, accent);
 
-    // Brightness slider
+    // Brightness slider; its corner follows the era's tile radius.
     let by = 52.0 + y_off;
+    let slider_r = skin.tile_radius.min(14.0);
     fb.fill_round_rect(
         22.0,
         by,
         w - 44.0,
         28.0,
-        14.0,
+        slider_r,
         if dark { 0xFF25_2B3B } else { 0xFFE2_E8F0 },
     );
     let fill_w = ((w - 44.0) * sensors.brightness).max(28.0);
-    fb.fill_round_rect(22.0, by, fill_w, 28.0, 14.0, 0xFF63_66F1);
+    fb.fill_round_rect(22.0, by, fill_w, 28.0, slider_r, accent);
     fb.fill_circle(38.0, by + 14.0, 4.5, 0xFFFFFFFF);
 
+    // Active-tile colors per era: compact/large-pill eras fill the
+    // tile with the solid accent, tonal-pill eras use an accent_soft
+    // fill with accent glyphs.
+    let tile_colors = |active: bool| -> (u32, u32, u32) {
+        if !active {
+            (inactive_bg, fg, muted)
+        } else if tonal {
+            // accent_soft is a light tonal container in every theme,
+            // so its text is dark ink with an accent sub-label.
+            (skin.accent_soft, 0xFF1F_1B2E, accent)
+        } else {
+            (accent, 0xFFFFFFFF, 0xCCFFFFFF)
+        }
+    };
+    let tile_icon_color = |active: bool, tfg: u32| -> u32 {
+        if active && tonal {
+            accent
+        } else {
+            tfg
+        }
+    };
+
     if full_qs {
-        let cols: usize = if landscape { 4 } else { 2 };
+        // CompactTiles (Android 11): small tiles, 3 columns, icon
+        // over label. Pill eras: large pills, 2 columns, icon beside
+        // the label.
+        let cols: usize = if landscape {
+            4
+        } else if compact {
+            3
+        } else {
+            2
+        };
         let tiles: [(&str, &str, bool, u8); 8] = [
             ("Wi-Fi", if qs_wifi { "On" } else { "Off" }, qs_wifi, 0),
             ("Bluetooth", if qs_bt { "On" } else { "Off" }, qs_bt, 1),
@@ -275,39 +362,56 @@ pub fn draw_shade_overlay(
         ];
         let gap = 10.0;
         let tw = (w - 44.0 - gap * (cols - 1) as f32) / cols as f32;
-        let th = 48.0;
+        let th = if compact { 66.0 } else { 48.0 };
         for (i, (title, sub, active, kind)) in tiles.iter().enumerate() {
             let col = (i % cols) as f32;
             let row = (i / cols) as f32;
             let tx = 22.0 + col * (tw + gap);
             let ty = 94.0 + y_off + row * (th + gap);
-            let bg = if *active {
-                0xFF63_66F1
-            } else if dark {
-                0xFF23_2938
+            let (bg, tfg, sfg) = tile_colors(*active);
+            let ifg = tile_icon_color(*active, tfg);
+            fb.fill_round_rect(tx, ty, tw, th, skin.tile_radius, bg);
+            let (icx, icy) = if compact {
+                (tx + tw * 0.5, ty + 24.0)
             } else {
-                0xFFE2_E8F0
+                (tx + 22.0, ty + th * 0.5)
             };
-            let tfg = if *active { 0xFFFFFFFF } else { fg };
-            let sfg = if *active { 0xCCFFFFFF } else { muted };
-            fb.fill_round_rect(tx, ty, tw, th, 20.0, bg);
-            let icx = tx + 22.0;
-            let icy = ty + th * 0.5;
-            match kind {
-                0 => draw_wifi_icon(fb, icx, icy, tfg),
-                1 => draw_bt_icon(fb, icx, icy, tfg),
-                2 => fb.fill_circle(icx, icy, 6.2, tfg),
-                3 => fb.stroke_round_rect(icx - 5.5, icy - 7.0, 11.0, 14.0, 2.0, 1.6, tfg),
-                4 => draw_plane_icon(fb, icx, icy, tfg),
-                6 => draw_moon_icon(fb, icx, icy, tfg),
-                7 => draw_bolt_icon(fb, icx, icy, tfg),
-                _ => draw_gear_icon_sm(fb, icx, icy, tfg),
+            if compact {
+                // Icon sits in its own circle, Android 11 style.
+                fb.fill_circle(
+                    icx,
+                    icy,
+                    15.0,
+                    if *active {
+                        0x33FF_FFFF
+                    } else if dark {
+                        0xFF2D_3548
+                    } else {
+                        0xFFFFFFFF
+                    },
+                );
             }
-            fb.draw_text(title, tx + 40.0, ty + 21.0, 11.5, tfg);
-            fb.draw_text(sub, tx + 40.0, ty + 35.5, 9.8, sfg);
+            match kind {
+                0 => draw_wifi_icon(fb, icx, icy, ifg),
+                1 => draw_bt_icon(fb, icx, icy, ifg),
+                2 => fb.fill_circle(icx, icy, 6.2, ifg),
+                3 => fb.stroke_round_rect(icx - 5.5, icy - 7.0, 11.0, 14.0, 2.0, 1.6, ifg),
+                4 => draw_plane_icon(fb, icx, icy, ifg),
+                6 => draw_moon_icon(fb, icx, icy, ifg),
+                7 => draw_bolt_icon(fb, icx, icy, ifg),
+                _ => draw_gear_icon_sm(fb, icx, icy, ifg),
+            }
+            if compact {
+                let lw = fb.measure_text(title, 10.5);
+                fb.draw_text(title, tx + (tw - lw) * 0.5, ty + 54.0, 10.5, tfg);
+            } else {
+                fb.draw_text(title, tx + 40.0, ty + 21.0, 11.5, tfg);
+                fb.draw_text(sub, tx + 40.0, ty + 35.5, 9.8, sfg);
+            }
         }
     } else {
-        // Stage 1: Compact 4-icon QS strip + notification cards
+        // Stage 1: compact 4-icon QS strip + notification cards.
+        // Tile shape and active color still follow the era.
         let qs_cols = 4;
         let gap = 8.0;
         let cw = (w - 44.0 - gap * (qs_cols - 1) as f32) / qs_cols as f32;
@@ -317,23 +421,11 @@ pub fn draw_shade_overlay(
         {
             let tx = 22.0 + i as f32 * (cw + gap);
             let ty = 92.0 + y_off;
-            fb.fill_round_rect(
-                tx,
-                ty,
-                cw,
-                38.0,
-                19.0,
-                if *active {
-                    0xFF6366F1
-                } else if dark {
-                    0xFF232938
-                } else {
-                    0xFFE2E8F0
-                },
-            );
+            let (bg, tfg, _) = tile_colors(*active);
+            let col = tile_icon_color(*active, tfg);
+            fb.fill_round_rect(tx, ty, cw, 38.0, skin.tile_radius.min(19.0), bg);
             let icx = tx + cw * 0.5;
             let icy = ty + 19.0;
-            let col = if *active { 0xFFFFFFFF } else { fg };
             match kind {
                 0 => draw_wifi_icon(fb, icx, icy, col),
                 1 => draw_bt_icon(fb, icx, icy, col),
@@ -349,7 +441,7 @@ pub fn draw_shade_overlay(
         } else {
             for (i, n) in shade.items.iter().take(3).enumerate() {
                 let ry = ny + i as f32 * 60.0;
-                fb.fill_round_rect(18.0, ry, w - 36.0, 52.0, 16.0, card_bg);
+                fb.fill_round_rect(18.0, ry, w - 36.0, 52.0, skin.notif_radius, card_bg);
                 fb.fill_circle(36.0, ry + 26.0, 10.0, n.accent);
                 fb.draw_text(&n.title, 54.0, ry + 22.0, 12.0, fg);
                 let tw = fb.measure_text(&n.time_label, 9.5);
@@ -368,7 +460,7 @@ pub fn draw_shade_overlay(
                 w - cw - 24.0,
                 (ny + 8.0).min(target_h - 14.0 + y_off),
                 11.0,
-                0xFF6366F1,
+                accent,
             );
         }
     }
@@ -383,7 +475,13 @@ pub fn draw_shade_overlay(
     );
 }
 
-pub fn draw_heads_up(fb: &mut Framebuffer, w: f32, dark: bool, shade: &ShadeState) {
+pub fn draw_heads_up(
+    fb: &mut Framebuffer,
+    w: f32,
+    dark: bool,
+    shade: &ShadeState,
+    skin: &AndroidSkin,
+) {
     let Some((notif, at)) = &shade.heads_up else {
         return;
     };
@@ -397,10 +495,10 @@ pub fn draw_heads_up(fb: &mut Framebuffer, w: f32, dark: bool, shade: &ShadeStat
         y,
         w - 24.0,
         56.0,
-        18.0,
+        skin.notif_radius,
         (card & 0x00FF_FFFF) | 0xF200_0000,
     );
-    fb.stroke_round_rect(12.0, y, w - 24.0, 56.0, 18.0, 1.0, border);
+    fb.stroke_round_rect(12.0, y, w - 24.0, 56.0, skin.notif_radius, 1.0, border);
     fb.fill_circle(34.0, y + 28.0, 12.0, notif.accent);
     fb.draw_text(
         &format!("{} · {}", notif.app, notif.title),
@@ -412,6 +510,7 @@ pub fn draw_heads_up(fb: &mut Framebuffer, w: f32, dark: bool, shade: &ShadeStat
     fb.draw_text(&notif.body, 54.0, y + 41.0, 10.5, muted);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_app_drawer(
     fb: &mut Framebuffer,
     w: f32,
@@ -420,6 +519,7 @@ pub fn draw_app_drawer(
     apps: &SystemAppsState,
     installed: &[InstalledApp],
     progress: f32,
+    skin: &AndroidSkin,
 ) {
     let (bg, card, border, _, fg, muted) = palette(dark);
     let y_off = (h * 0.65) * (1.0 - progress);
@@ -428,7 +528,7 @@ pub fn draw_app_drawer(
     let sy = STATUS_BAR_H + 14.0 + y_off;
     fb.fill_round_rect(16.0, sy, w - 32.0, 38.0, 19.0, card);
     fb.stroke_round_rect(16.0, sy, w - 32.0, 38.0, 19.0, 0.9, border);
-    draw_search_icon(fb, 35.0, sy + 19.0, fg);
+    draw_search_icon(fb, 35.0, sy + 19.0, skin.accent);
     let q_shown = if apps.search_query.is_empty() {
         "Search all apps..."
     } else {
@@ -458,9 +558,10 @@ pub fn draw_app_drawer(
         if cy < sy + 30.0 || cy > h - 18.0 {
             continue;
         }
-        fb.fill_circle(cx, cy, 23.0, *color);
-        fb.stroke_circle(cx, cy, 23.0, 0.8, 0x33FFFFFF);
-        draw_app_glyph(fb, cx, cy, *kind, label, 0xFFFFFFFF);
+        // Installed apps (kind 99) take the era accent; built-ins
+        // keep their brand color unless themed icons apply.
+        let base = if *kind == 99 { skin.accent } else { *color };
+        draw_builtin_icon(fb, cx, cy, 23.0, base, *kind, label, skin);
         let lw = fb.measure_text(label, 10.5);
         fb.draw_text(label, cx - lw * 0.5, cy + 38.0, 10.5, fg);
     }
